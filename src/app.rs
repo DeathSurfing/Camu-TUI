@@ -284,7 +284,7 @@ impl App {
             .or_else(|_| std::env::var("CAMU_PARENT_PASSWORD"))
             .unwrap_or_default();
 
-        let (default_start, default_end) = default_weekend_range();
+        let (default_start, default_end) = default_date_range();
         let login_field = if email.is_empty() {
             LoginField::Email
         } else if password.is_empty() {
@@ -1409,16 +1409,9 @@ impl App {
     }
 }
 
-fn default_weekend_range() -> (NaiveDate, NaiveDate) {
+fn default_date_range() -> (NaiveDate, NaiveDate) {
     let today = Local::now().date_naive();
-    let weekday_num = today.weekday().num_days_from_monday() as i64; // Mon=0 .. Sun=6
-    let mut days_to_sat = (5 - weekday_num).rem_euclid(7);
-    if days_to_sat == 0 {
-        days_to_sat = 7;
-    }
-    let sat = today + Duration::days(days_to_sat);
-    let sun = sat + Duration::days(1);
-    (sat, sun)
+    (today, today + Duration::days(7))
 }
 
 #[cfg(test)]
@@ -1450,5 +1443,12 @@ mod tests {
         assert_eq!(plan.len(), 1);
         assert_eq!(plan[0].frdt_iso, "2026-12-19T01:00:00Z");
         assert_eq!(plan[0].todt_iso, "2026-12-21T23:00:00Z");
+    }
+
+    #[test]
+    fn default_range_is_today_to_next_week() {
+        let (start, end) = default_date_range();
+        assert_eq!(start, Local::now().date_naive());
+        assert_eq!(end, start + Duration::days(7));
     }
 }
