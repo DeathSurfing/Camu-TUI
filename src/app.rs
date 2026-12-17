@@ -1,5 +1,6 @@
 use crate::academics::{
     AttendanceLogEntry, AttendanceSummary, DayTimetable, Highlight, LogFilter, Period, SubjectAttendance,
+    WeekTimetable, week_monday,
 };
 use crate::clipboard;
 use crate::leave::{
@@ -618,6 +619,11 @@ pub enum WorkerEvent {
         date: NaiveDate,
         result: Result<DayTimetable, String>,
     },
+    /// A Monday–Sunday week for the grid, keyed by its Monday.
+    WeekLoaded {
+        monday: NaiveDate,
+        result: Result<WeekTimetable, String>,
+    },
     AttendanceLoaded(Result<AttendanceSummary, String>),
     AttendanceLogLoaded {
         subj_id: String,
@@ -655,6 +661,14 @@ pub enum WorkerEvent {
 
 /// Wait this long after the last day-step before fetching, so holding ←/→ doesn't spam MyCamu.
 const TIMETABLE_DEBOUNCE_MS: u128 = 250;
+
+/// Timetable layout: one day's timeline or the whole week as a grid (`w` toggles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TtMode {
+    #[default]
+    Day,
+    Week,
+}
 
 /// Everything `App` needs from the outside world; lets tests build an offline app.
 pub struct AppInit {
@@ -733,6 +747,15 @@ pub struct App {
     pub tt_scroll: usize,
     /// Periods that fit on screen (written by the renderer, used to clamp scrolling).
     pub tt_capacity: Cell<usize>,
+    pub tt_mode: TtMode,
+    /// Weekly grids keyed by the week's Monday.
+    pub wk_cache: HashMap<NaiveDate, WeekTimetable>,
+    pub wk_inflight: HashSet<NaiveDate>,
+    pub wk_errors: HashMap<NaiveDate, String>,
+    /// First visible time-slot row of the week grid.
+    pub wk_scroll: usize,
+    /// Time-slot rows that fit on screen (written by the renderer).
+    pub wk_capacity: Cell<usize>,
 
     // Attendance view
     pub att: Option<AttendanceSummary>,
@@ -857,6 +880,12 @@ impl App {
             tt_nav_at: None,
             tt_scroll: 0,
             tt_capacity: Cell::new(usize::MAX),
+            tt_mode: TtMode::Day,
+            wk_cache: HashMap::new(),
+            wk_inflight: HashSet::new(),
+            wk_errors: HashMap::new(),
+            wk_scroll: 0,
+            wk_capacity: Cell::new(usize::MAX),
             att: None,
             att_loading: false,
             att_error: None,
@@ -1043,6 +1072,10 @@ impl App {
         self.tt_cache.clear();
         self.tt_errors.clear();
         self.tt_inflight.clear();
+        self.wk_cache.clear();
+        self.wk_errors.clear();
+        self.wk_inflight.clear();
+        self.wk_scroll = 0;
         self.att = None;
         self.att_error = None;
         self.att_loading = false;
@@ -1222,6 +1255,27 @@ impl App {
                             self.set_status(Tone::Error, "Couldn't load the timetable.");
                         }
                         self.tt_errors.insert(date, e);
+                    }
+                }
+            }
+            WorkerEvent::WeekLoaded { monday, result } => {
+                self.wk_inflight.remove(&monday);
+                match result {
+                    Ok(week) => {
+                        self.wk_errors.remove(&monday);
+                        self.wk_cache.insert(monday, week);
+                        if monday == week_monday(self.tt_date) {
+                            self.wk_autoscroll();
+                        }
+                    }
+                    Err(e) => {
+                        if monday == week_monday(self.tt_date)
+                            && self.view == View::Timetable
+                            && self.tt_mode == TtMode::Week
+                        {
+                            self.set_status(Tone::Error, "Couldn't load the week.");
+                        }
+                        self.wk_errors.insert(monday, e);
                     }
                 }
             }
@@ -1689,22 +1743,36 @@ impl App {
     // ───────────────────────────── timetable ─────────────────────────────
 
     fn handle_timetable_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('w') {
+            self.tt_set_mode(match self.tt_mode {
+                TtMode::Day => TtMode::Week,
+                TtMode::Week => TtMode::Day,
+            });
+            return;
+        }
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
             KeyCode::Left | KeyCode::Char('h') => self.tt_step(if shift { -7 } else { -1 }),
             KeyCode::Right | KeyCode::Char('l') => self.tt_step(if shift { 7 } else { 1 }),
-            KeyCode::Char('[') | KeyCode::PageUp => self.tt_step(-7),
-            KeyCode::Char(']') | KeyCode::PageDown => self.tt_step(7),
+            KeyCode::Char('[') => self.tt_step(-7),
+            KeyCode::Char(']') => self.tt_step(7),
             KeyCode::Char('t') => {
                 let today = self.now().date();
                 if self.tt_date != today {
+                    let week_changed = week_monday(today) != week_monday(self.tt_date);
                     self.tt_date = today;
                     self.tt_nav_at = None;
                     self.tt_autoscroll();
+                    if week_changed {
+                        self.wk_autoscroll();
+                    }
                     self.request_timetable(false);
                 }
             }
             KeyCode::Char('r') => self.request_timetable(true),
+            _ if self.tt_mode == TtMode::Week => self.handle_week_key(key),
+            KeyCode::PageUp => self.tt_step(-7),
+            KeyCode::PageDown => self.tt_step(7),
             KeyCode::Down | KeyCode::Char('j') => {
                 let len = self.tt_cache.get(&self.tt_date).map_or(0, |d| d.periods.len());
                 let max = len.saturating_sub(self.tt_capacity.get().max(1));
@@ -1716,10 +1784,66 @@ impl App {
         }
     }
 
+    /// Week-grid-only keys: vertical scrolling and ↵ to open the selected day.
+    fn handle_week_key(&mut self, key: KeyEvent) {
+        let rows = self.wk_cache.get(&week_monday(self.tt_date)).map_or(0, |w| w.slots().len());
+        let cap = self.wk_capacity.get().clamp(1, rows.max(1));
+        let max = rows.saturating_sub(cap);
+        match key.code {
+            KeyCode::Enter => self.tt_set_mode(TtMode::Day),
+            KeyCode::Down | KeyCode::Char('j') => self.wk_scroll = (self.wk_scroll + 1).min(max),
+            KeyCode::Up | KeyCode::Char('k') => self.wk_scroll = self.wk_scroll.saturating_sub(1).min(max),
+            KeyCode::PageDown => self.wk_scroll = (self.wk_scroll + cap).min(max),
+            KeyCode::PageUp => self.wk_scroll = self.wk_scroll.min(max).saturating_sub(cap),
+            KeyCode::Home | KeyCode::Char('g') => self.wk_scroll = 0,
+            KeyCode::End | KeyCode::Char('G') => self.wk_scroll = max,
+            _ => {}
+        }
+    }
+
+    /// Switches Day ↔ Week, keeping the selected date, and loads what the new layout needs.
+    fn tt_set_mode(&mut self, mode: TtMode) {
+        if self.tt_mode == mode {
+            return;
+        }
+        self.tt_mode = mode;
+        self.tt_nav_at = None;
+        match mode {
+            TtMode::Day => self.tt_autoscroll(),
+            TtMode::Week => self.wk_autoscroll(),
+        }
+        self.request_timetable(false);
+    }
+
     fn tt_step(&mut self, days: i64) {
+        let before = week_monday(self.tt_date);
         self.tt_date += Duration::days(days);
         self.tt_nav_at = Some(Instant::now());
         self.tt_autoscroll();
+        if week_monday(self.tt_date) != before {
+            self.wk_autoscroll();
+        }
+    }
+
+    /// Scrolls the week grid so the running/next class is in view when the week holds today;
+    /// other weeks start at the first time slot.
+    fn wk_autoscroll(&mut self) {
+        self.wk_scroll = 0;
+        let now = self.now();
+        let Some(week) = self.wk_cache.get(&week_monday(self.tt_date)) else {
+            return;
+        };
+        if week_monday(now.date()) != week.monday {
+            return;
+        }
+        let slots = week.slots();
+        let Some(i) = slots.iter().position(|s| s.end.or(s.start).is_some_and(|t| t > now.time())) else {
+            return;
+        };
+        let cap = self.wk_capacity.get().max(1);
+        if i >= cap {
+            self.wk_scroll = (i + 1).saturating_sub(cap).min(slots.len().saturating_sub(cap));
+        }
     }
 
     /// Scrolls today's schedule so the running/next class is in view; other days start at the top.
@@ -1763,8 +1887,16 @@ impl App {
         }
     }
 
-    /// Fetches the selected day unless it's cached, loading or failed (`force` refetches).
+    /// Fetches what the current layout shows: the selected day, or its whole week.
     pub fn request_timetable(&mut self, force: bool) {
+        match self.tt_mode {
+            TtMode::Day => self.request_day_timetable(force),
+            TtMode::Week => self.request_week_timetable(force),
+        }
+    }
+
+    /// Fetches the selected day unless it's cached, loading or failed (`force` refetches).
+    fn request_day_timetable(&mut self, force: bool) {
         let date = self.tt_date;
         if self.tt_inflight.contains(&date) {
             return;
@@ -1788,6 +1920,53 @@ impl App {
             let _ = tx.send(WorkerEvent::TimetableLoaded {
                 date,
                 result: client.get_timetable(&ctx, date),
+            });
+        });
+    }
+
+    /// Load state of the selected day's week.
+    pub fn week_state(&self) -> Fetch<'_, WeekTimetable> {
+        let monday = week_monday(self.tt_date);
+        if let Some(week) = self.wk_cache.get(&monday) {
+            return Fetch::Ready(week);
+        }
+        if self.ctx.is_none() {
+            return Fetch::NotSignedIn;
+        }
+        if !self.has_program_meta() {
+            return Fetch::NeedsResignIn;
+        }
+        match self.wk_errors.get(&monday) {
+            Some(e) => Fetch::Failed(e),
+            None => Fetch::Loading,
+        }
+    }
+
+    /// Fetches the selected day's week unless it's cached, loading or failed (`force` refetches).
+    fn request_week_timetable(&mut self, force: bool) {
+        let monday = week_monday(self.tt_date);
+        if self.wk_inflight.contains(&monday) {
+            return;
+        }
+        if !force && (self.wk_cache.contains_key(&monday) || self.wk_errors.contains_key(&monday)) {
+            return;
+        }
+        let (Some(client), Some(ctx)) = (self.client.clone(), self.ctx.clone()) else {
+            return;
+        };
+        if !ctx.has_program_meta() {
+            return;
+        }
+        if force {
+            self.wk_errors.remove(&monday);
+            self.set_status(Tone::Info, format!("Refreshing the week of {}…", monday.format("%-d %b")));
+        }
+        self.wk_inflight.insert(monday);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(WorkerEvent::WeekLoaded {
+                monday,
+                result: client.get_week_timetable(&ctx, monday),
             });
         });
     }
@@ -3882,6 +4061,191 @@ pub(crate) mod tests {
         assert_eq!(app.tt_scroll, 2);
     }
 
+    fn sample_week() -> WeekTimetable {
+        WeekTimetable::from_output(&crate::academics::tests::sample_week_output(), week_monday(thu())).unwrap()
+    }
+
+    fn d(day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, day).unwrap()
+    }
+
+    #[test]
+    fn w_toggles_day_and_week_keeping_the_date() {
+        let (mut app, _) = test_app();
+        signed_in(&mut app);
+        press(&mut app, KeyCode::Char('4'));
+        assert_eq!(app.tt_mode, TtMode::Day);
+        assert_eq!(app.week_state(), Fetch::Loading, "no client → nothing fetched");
+        press(&mut app, KeyCode::Char('w'));
+        assert_eq!(app.tt_mode, TtMode::Week);
+        assert_eq!(app.tt_date, thu());
+        app.wk_cache.insert(d(14), sample_week());
+        assert!(matches!(app.week_state(), Fetch::Ready(w) if w.classes.len() == 7));
+        press(&mut app, KeyCode::Char('w'));
+        assert_eq!(app.tt_mode, TtMode::Day);
+        // `w` only means something on the Timetable tab.
+        press(&mut app, KeyCode::Char('5'));
+        press(&mut app, KeyCode::Char('w'));
+        assert_eq!(app.tt_mode, TtMode::Day);
+        assert_eq!(app.view, View::Attendance);
+    }
+
+    #[test]
+    fn week_navigation_moves_the_day_and_crosses_weeks() {
+        let (mut app, _) = test_app();
+        signed_in(&mut app);
+        app.view = View::Timetable;
+        app.tt_mode = TtMode::Week;
+        app.wk_cache.insert(d(14), sample_week());
+        // → three times from Thu 17 → Sun 20 (same week), once more → Mon 21 (next week).
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Right);
+        }
+        assert_eq!(app.tt_date, d(20));
+        assert!(matches!(app.week_state(), Fetch::Ready(_)));
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.tt_date, d(21));
+        assert_eq!(week_monday(app.tt_date), d(21));
+        assert_eq!(app.week_state(), Fetch::Loading);
+        // ← back across the boundary to Sunday of the cached week.
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.tt_date, d(20));
+        assert!(matches!(app.week_state(), Fetch::Ready(_)));
+        // [ ] and shift+←/→ jump whole weeks, keeping the weekday.
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.tt_date, d(13));
+        press(&mut app, KeyCode::Char(']'));
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.tt_date, d(27));
+        press_mod(&mut app, KeyCode::Left, KeyModifiers::SHIFT);
+        assert_eq!(app.tt_date, d(20));
+        press_mod(&mut app, KeyCode::Right, KeyModifiers::SHIFT);
+        assert_eq!(app.tt_date, d(27));
+        // t → today (and this week).
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(app.tt_date, thu());
+        assert!(matches!(app.week_state(), Fetch::Ready(w) if w.monday == d(14)));
+        assert_eq!(app.tt_mode, TtMode::Week, "navigation never leaves the grid");
+    }
+
+    #[test]
+    fn enter_opens_the_selected_day_in_day_view() {
+        let (mut app, _) = test_app();
+        signed_in(&mut app);
+        app.view = View::Timetable;
+        app.tt_mode = TtMode::Week;
+        app.wk_cache.insert(d(14), sample_week());
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.tt_mode, TtMode::Day);
+        assert_eq!(app.tt_date, d(15));
+        assert_eq!(app.timetable_state(), Fetch::Loading, "the day itself loads next");
+        // Enter does nothing in Day view.
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((app.tt_mode, app.tt_date), (TtMode::Day, d(15)));
+    }
+
+    #[test]
+    fn week_grid_scrolls_within_capacity() {
+        let (mut app, _) = test_app();
+        signed_in(&mut app);
+        app.view = View::Timetable;
+        app.tt_mode = TtMode::Week;
+        app.wk_cache.insert(d(14), sample_week()); // 4 time slots
+        app.wk_capacity.set(2);
+        for _ in 0..10 {
+            press(&mut app, KeyCode::Down);
+        }
+        assert_eq!(app.wk_scroll, 2);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.wk_scroll, 1);
+        press(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.wk_scroll, 0);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.wk_scroll, 2);
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.wk_scroll, 0);
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.wk_scroll, 2);
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.wk_scroll, 1);
+        // PageUp/PageDown scroll in the grid; they don't change the date.
+        assert_eq!(app.tt_date, thu());
+        // When this week loads, it scrolls to the next class: at 1:00 PM that's the 2:00 PM slot (index 3).
+        app.now_override = thu().and_hms_opt(13, 0, 0);
+        app.handle_worker_event(WorkerEvent::WeekLoaded { monday: d(14), result: Ok(sample_week()) });
+        assert_eq!(app.wk_scroll, 2);
+        // Other weeks start at the top.
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.wk_scroll, 0);
+    }
+
+    #[test]
+    fn week_fetches_once_debounces_and_records_errors() {
+        // A client pointed at a closed local port: exercises the worker without touching MyCamu.
+        let (mut app, _) = test_app();
+        signed_in(&mut app);
+        app.client = Some(CamuClient::new("http://127.0.0.1:9").unwrap());
+        app.view = View::Timetable;
+        app.tt_mode = TtMode::Week;
+        app.request_timetable(false);
+        assert!(app.wk_inflight.contains(&d(14)));
+        assert!(app.tt_inflight.is_empty(), "week mode fetches the week, not the day");
+        app.request_timetable(false);
+        app.request_timetable(true);
+        assert_eq!(app.wk_inflight.len(), 1, "no duplicate requests while one is in flight");
+        let started = Instant::now();
+        while !app.wk_inflight.is_empty() && started.elapsed().as_secs() < 20 {
+            thread::sleep(std::time::Duration::from_millis(20));
+            app.tt_nav_at = Some(Instant::now()); // keep on_tick from re-requesting
+            app.on_tick();
+        }
+        assert!(app.wk_inflight.is_empty());
+        assert!(matches!(app.week_state(), Fetch::Failed(_)));
+        // A failed week isn't retried automatically…
+        app.request_timetable(false);
+        assert!(app.wk_inflight.is_empty());
+        // …only with r.
+        press(&mut app, KeyCode::Char('r'));
+        assert!(app.wk_inflight.contains(&d(14)));
+
+        // Stepping across weeks waits for the debounce before fetching.
+        app.wk_cache.insert(d(14), sample_week());
+        app.wk_inflight.clear();
+        press(&mut app, KeyCode::Char(']'));
+        press(&mut app, KeyCode::Char(']'));
+        app.on_tick();
+        assert!(app.wk_inflight.is_empty(), "still inside the 250ms debounce");
+        app.tt_nav_at = Instant::now().checked_sub(std::time::Duration::from_millis(300));
+        app.on_tick();
+        assert_eq!(app.wk_inflight.iter().copied().collect::<Vec<_>>(), [d(28)], "only the week we landed on");
+        // Cached weeks are never refetched.
+        app.tt_date = thu();
+        app.tt_nav_at = None;
+        app.on_tick();
+        assert_eq!(app.wk_inflight.len(), 1);
+    }
+
+    #[test]
+    fn week_load_events_fill_cache_and_errors() {
+        let (mut app, _) = test_app();
+        signed_in(&mut app);
+        app.view = View::Timetable;
+        app.tt_mode = TtMode::Week;
+        app.handle_worker_event(WorkerEvent::WeekLoaded { monday: d(14), result: Err("HTTP 500".into()) });
+        assert_eq!(app.week_state(), Fetch::Failed("HTTP 500"));
+        assert_eq!(app.status.tone, Tone::Error);
+        app.handle_worker_event(WorkerEvent::WeekLoaded { monday: d(14), result: Ok(sample_week()) });
+        assert!(matches!(app.week_state(), Fetch::Ready(_)));
+        assert!(app.wk_errors.is_empty());
+        app.ctx.as_mut().unwrap().pr_id.clear();
+        app.tt_date = d(28);
+        assert_eq!(app.week_state(), Fetch::NeedsResignIn);
+        app.ctx = None;
+        assert_eq!(app.week_state(), Fetch::NotSignedIn);
+    }
+
     fn attendance() -> AttendanceSummary {
         AttendanceSummary::from_output(&crate::academics::tests::sample_attendance_output()).unwrap()
     }
@@ -3941,6 +4305,9 @@ pub(crate) mod tests {
         let (mut app, _) = test_app();
         signed_in(&mut app);
         app.tt_cache.insert(thu(), timetable_day());
+        app.wk_cache.insert(d(14), sample_week());
+        app.wk_errors.insert(d(21), "HTTP 500".into());
+        app.wk_scroll = 3;
         app.att = Some(attendance());
         let ctx = app.ctx.clone().unwrap();
         app.handle_worker_event(WorkerEvent::LoginOk {
@@ -3951,6 +4318,7 @@ pub(crate) mod tests {
             email: None,
         });
         assert!(app.tt_cache.is_empty() && app.att.is_none());
+        assert!(app.wk_cache.is_empty() && app.wk_errors.is_empty() && app.wk_scroll == 0, "week cache cleared too");
         assert_eq!(app.leaves.len(), 1, "login fills Recent leaves from the same getAllleave/ call");
     }
 

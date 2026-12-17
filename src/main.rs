@@ -205,6 +205,11 @@ USAGE
 VIEWS (1–6, F1–F6 or tab / shift+tab)
   1 Run · 2 Passes · 3 Leave · 4 Timetable · 5 Attendance · 6 Defaults      press ? in any view for its keys
 
+TIMETABLE
+  4 Timetable → w toggles the Day timeline ↔ the Week grid (Mon–Sat, plus Sun when it has classes).
+  ←/→ ±1 day (crosses into the next/previous week), [ ] or shift+←/→ ±1 week, t today, r refresh.
+  Week grid: ↑/↓ j/k pgup/pgdn scroll, ↵ opens the selected day in the Day view.
+
 LEAVE / OD
   3 Leave → pick Type (OD · Medical Leave · Leave …) and Scope (Full day · Half day · Period-wise),
   set the dates (←/→ ±1 day, shift ±7, e types one), type or paste (cmd/ctrl+v) a reason,

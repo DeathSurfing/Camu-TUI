@@ -1,6 +1,6 @@
 # Camu-TUI
 
-A calm terminal UI for MyCamu (`student.camu.in`): apply and parent-approve gate passes across a date range, apply for an **OD, Medical Leave or Leave** (full day, half day or period-wise) and cancel it again, browse the day's **timetable**, keep an eye on **attendance**, and apply a **period-wise OD** for any class you were marked absent in. It can also run the gate-pass job weekly through cron.
+A calm terminal UI for MyCamu (`student.camu.in`): apply and parent-approve gate passes across a date range, apply for an **OD, Medical Leave or Leave** (full day, half day or period-wise) and cancel it again, browse the **timetable** as a day timeline or a week grid, keep an eye on **attendance**, and apply a **period-wise OD** for any class you were marked absent in. It can also run the gate-pass job weekly through cron.
 
 ## Install & Run
 
@@ -25,7 +25,7 @@ Set your defaults once. After that, each run only needs a date range.
 | **Run** | `1` | A one-glance summary of your defaults, a **Start** and **End** date (`←/→` to step, `shift` for ±7 days), and **Run** (`Enter` / `r` / `Ctrl+S`). Run creates the missing passes and parent-approves any pending (`SUB`) passes in the range. The plan shows every date as `READY`, `APPROVE` or `DONE`, then switches to a progress bar and a short log while it runs. |
 | **Passes** | `2` | Recent gate passes with status badges and a pending count. `a` approves the selected pending pass (or all pending ones), `A` approves all, `c` cancels (asks first), `r` refreshes. |
 | **Leave** | `3` | Apply for an **OD**, **Medical Leave**, **Leave** (or any other leave type your institute has) for a full day, half day or chosen periods, and browse / cancel your recent leaves & ODs. |
-| **Timetable** | `4` | The day's classes as a timeline, with the running (`NOW`) or next (`NEXT`) class highlighted. |
+| **Timetable** | `4` | The day's classes as a timeline, with the running (`NOW`) or next (`NEXT`) class highlighted. Press `w` for the **week grid** (Mon–Sat, plus Sunday when it has classes). |
 | **Attendance** | `5` | Overall, this-month and per-subject attendance, how many classes you can skip or must attend, and a per-subject log where `Enter` on an absent class applies an OD for that period. |
 | **Defaults** | `6` | Gate pass type, default range, from/to time, reason, day filter, mode, auto-approve and skip duplicates. Changes **save automatically**. This view also holds the **weekly auto-run** cron toggle (`t`), a dry run (`x`) and the recent `cron.log` (`l`). |
 
@@ -53,7 +53,7 @@ Times wrap around midnight. Each step is saved to `config.json` straight away in
 ### Daily timetable
 
 ```
-◂  Thu, 17 Dec 2026  ▸   Today                       3 classes  ·  1 cancelled
+◂  Thu, 17 Dec 2026  ▸   Today          3 classes  ·  1 cancelled    Day · Week   w
 
 9:00 – 9:50 AM   ┃  Data Structures                        NOW   ✓ Attended
 Period 1 · 50m   ┃  Prof. Rao · Lab 2
@@ -62,10 +62,37 @@ Period 1 · 50m   ┃  Prof. Rao · Lab 2
 Period 2 · 50m   ┃  Dr. Sen
 ```
 
-* `←` / `→` previous / next day, `[` / `]` (or `Shift+←/→`) a week back / ahead, `t` back to today, `↑` / `↓` scroll a long day, `r` refresh the day.
+* `←` / `→` previous / next day, `[` / `]` (or `Shift+←/→`) a week back / ahead, `t` back to today, `↑` / `↓` scroll a long day, `r` refresh the day, `w` switch to the week grid.
 * Each class shows its time, length, subject, faculty · room · topic, and badges: `NOW` or `NEXT` for today, a green `✓ Attended` once attendance is marked, and `CANCELLED` (dimmed) for cancelled periods.
 * Holidays show the holiday's name and type. A day without classes says *No classes scheduled for this day*.
 * Days load when you first open the tab and are kept in memory. Stepping back and forth doesn't fetch them again, and holding an arrow key waits until you stop before fetching. `r` always fetches again.
+
+### Weekly timetable grid
+
+Press `w` on the Timetable tab to switch between the **Day** timeline and the **Week** grid (the `Day · Week` switcher on the right of the header shows which one is active).
+
+```
+◂  14 – 20 Dec 2026  ▸   This week                6 classes  ·  1 cancelled  ·  4 holidays    Day · Week   w
+
+       TIME  Mon 14           Tue 15           Wed 16           ▸ Thu 17 ●       Fri 18           Sat 19
+───────────────────────────────────────────────────────────────────────────────────────────────────────────
+    all day                                    Founders' Day                     Tech Fest        Tech Fest
+  9:00–9:50  Data Structures                                    Data Structures                   Saturday Seminar
+             Lab 2                                              Lab 2
+
+10:00–10:50                   Discrete Maths                    Discrete Maths
+                                                                cancelled
+
+▸ Thu, 17 Dec 2026   Today  ·  2 classes · 1 cancelled                                                ↵ open day
+  9:00 Data Structures  ·  10:00 Discrete Maths  ·  2:00 Compiler Design Lab
+```
+
+* One row per start time, one column per day. Columns are Monday to Saturday; Sunday is added when it has a class or holiday, or when it's the selected day.
+* The selected day is marked `▸` (and underlined in the header rule), today has a `●`, and the running class is green. Cancelled classes are dimmed and struck through. Holidays appear in an amber **all day** row.
+* Narrow terminals show start times (`9:00 AM`) and one line per class; wider ones show ranges (`9:00–9:50`) and the room under each class.
+* The strip at the bottom names the selected day in words, its holiday, and every class with its full title, so a truncated cell is never a mystery.
+* `←` / `→` move the selected day (stepping past Sunday or Monday moves to the next or previous week), `[` / `]` or `Shift+←/→` jump a week, `t` goes back to today, `↑` / `↓` (`j` / `k`, `PgUp` / `PgDn`) scroll a long week, `Enter` opens the selected day in the Day view, and `r` refreshes the week.
+* Weeks come from one `POST /api/Timetable/get` call with `schdlTyp: "showCurWeek"` and `start` / `end` set to Monday and Sunday. They're cached by week, fetched only once at a time, and wait 250 ms after you stop stepping, just like days. Signing in again clears them.
 
 ### Attendance tracker
 

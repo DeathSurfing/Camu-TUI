@@ -1,13 +1,13 @@
 //! Calm, minimal rendering: one top bar, one view, one footer line.
 
 use crate::academics::{
-    AttendanceSummary, DayTimetable, Highlight, LogFilter, Margin, Period, fmt_clock, fmt_minutes, fmt_range,
-    parse_clock_range,
+    AttendanceSummary, DayTimetable, Highlight, LogFilter, Margin, Period, WeekSlot, WeekTimetable, fmt_clock,
+    fmt_minutes, fmt_range, parse_clock_range, week_monday,
 };
 use crate::api::parse_flexible_time;
 use crate::app::{
     App, DefaultsField, EditTarget, Fetch, LeaveField, LogKind, LoginField, OdFocus, PlanAction, RunField, Screen,
-    Tone, View, count_plan, date_words, pass_date_label,
+    Tone, TtMode, View, count_plan, date_words, pass_date_label,
 };
 use crate::leave::{LeaveRecord, LeaveScope, LeaveStatus};
 use crate::config::MAX_RANGE_DAYS;
@@ -423,9 +423,25 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
             }
             _ => vec![("←→", "change"), ("↑↓", "field"), ("ctrl+s", "apply"), ("?", "help"), ("q", "quit")],
         },
-        View::Timetable => {
-            vec![("←→", "day"), ("[ ]", "week"), ("t", "today"), ("r", "refresh"), ("?", "help"), ("q", "quit")]
-        }
+        View::Timetable if app.tt_mode == TtMode::Week => vec![
+            ("←→", "day"),
+            ("w", "day view"),
+            ("↵", "open day"),
+            ("[ ]", "±week"),
+            ("t", "today"),
+            ("r", "refresh"),
+            ("?", "help"),
+            ("q", "quit"),
+        ],
+        View::Timetable => vec![
+            ("←→", "day"),
+            ("w", "week view"),
+            ("[ ]", "±week"),
+            ("t", "today"),
+            ("r", "refresh"),
+            ("?", "help"),
+            ("q", "quit"),
+        ],
         View::Attendance if app.att_log.is_some() => {
             let mut v = vec![("esc", "back"), ("f", "filter"), ("↑↓", "select"), ("?", "help"), ("q", "quit")];
             if app.selected_log_entry().is_some_and(|e| e.can_apply_od()) {
@@ -1419,39 +1435,466 @@ fn draw_day(frame: &mut Frame, app: &App, day: &DayTimetable, area: Rect) {
     frame.render_stateful_widget(view, area, &mut state);
 }
 
+/// `Day · Week  w`, the active layout as a pill.
+fn mode_switcher(mode: TtMode) -> Vec<Span<'static>> {
+    let tab = |label: &str, active: bool| {
+        if active { pill(label, ACCENT) } else { Span::styled(format!(" {label} "), muted()) }
+    };
+    vec![
+        tab("Day", mode == TtMode::Day),
+        Span::styled("·", muted()),
+        tab("Week", mode == TtMode::Week),
+        Span::styled("  w", soft().add_modifier(Modifier::BOLD)),
+    ]
+}
+
+/// The timetable's top line: date navigation on the left; summary and the Day/Week switcher on
+/// the right. Optional parts (`extra` on the left, then the long summary, then any summary)
+/// are dropped, in that order of preference, until everything fits on one line.
+fn draw_tt_header(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    nav: Vec<Span<'static>>,
+    extra: Vec<Span<'static>>,
+    summaries: &[Line<'static>],
+) {
+    let top = Rect { height: 1, ..area };
+    let switch = mode_switcher(app.tt_mode);
+    let right_for = |summary: Option<&Line<'static>>| {
+        let mut spans: Vec<Span<'static>> = summary.map(|l| l.spans.clone()).unwrap_or_default();
+        if !spans.is_empty() {
+            spans.push(Span::raw("   "));
+        }
+        spans.extend(switch.iter().cloned());
+        Line::from(spans)
+    };
+    let nav_w = Line::from(nav.clone()).width();
+    let extra_w = Line::from(extra.clone()).width();
+    // Keep `extra` with every summary first, then every summary without it, then no summary.
+    let shown: Vec<&Line<'static>> = summaries.iter().filter(|l| l.width() > 0).collect();
+    let mut choices = [true, false]
+        .into_iter()
+        .flat_map(|x| shown.iter().map(move |s| (x, Some(*s))))
+        .chain([(true, None), (false, None)]);
+    let (with_extra, summary) = choices
+        .find(|(x, s)| nav_w + if *x { extra_w } else { 0 } + right_for(*s).width() + 3 <= area.width as usize)
+        .unwrap_or((false, None));
+    let mut left = nav;
+    if with_extra {
+        left.extend(extra);
+    }
+    frame.render_widget(Paragraph::new(Line::from(left)), top);
+    frame.render_widget(Paragraph::new(right_for(summary)).alignment(Alignment::Right), top);
+}
+
 fn draw_timetable(frame: &mut Frame, app: &App, area: Rect) {
+    match app.tt_mode {
+        TtMode::Day => draw_day_mode(frame, app, area),
+        TtMode::Week => draw_week_mode(frame, app, area),
+    }
+}
+
+fn refreshing_line(app: &App) -> Line<'static> {
+    Line::from(vec![Span::styled(format!("{} ", spinner(app)), accent()), Span::styled("refreshing", muted())])
+}
+
+fn draw_day_mode(frame: &mut Frame, app: &App, area: Rect) {
     let date = app.tt_date;
     let today = app.now().date();
     let wide = area.width >= 100;
-    let mut bar = vec![
+    let nav = vec![
         Span::styled("◂  ", accent()),
         Span::styled(date.format("%a, %-d %b %Y").to_string(), strong()),
         Span::styled("  ▸", accent()),
         Span::raw("   "),
         day_tag(date, today),
     ];
+    let mut extra = Vec::new();
     if matches!(date.weekday(), Weekday::Sat | Weekday::Sun) && (date - today).num_days().abs() > 1 {
-        bar.push(Span::styled("  ·  weekend", muted()));
+        extra.push(Span::styled("  ·  weekend", muted()));
     }
     let state = app.timetable_state();
     let refreshing = app.tt_inflight.contains(&date) && matches!(state, Fetch::Ready(_));
-    let right = match &state {
-        _ if refreshing => Line::from(vec![
-            Span::styled(format!("{} ", spinner(app)), accent()),
-            Span::styled("refreshing", muted()),
-        ]),
-        Fetch::Ready(day) => timetable_summary(day, wide),
-        _ => Line::default(),
+    let summaries = match &state {
+        _ if refreshing => vec![refreshing_line(app)],
+        Fetch::Ready(day) => vec![timetable_summary(day, wide), timetable_summary(day, false)],
+        _ => Vec::new(),
     };
-    let top = Rect { height: 1, ..area };
-    frame.render_widget(Paragraph::new(Line::from(bar)), top);
-    frame.render_widget(Paragraph::new(right).alignment(Alignment::Right), top);
+    draw_tt_header(frame, app, area, nav, extra, &summaries);
 
     let body = body_below(area, 2);
     match &state {
         Fetch::Ready(day) => draw_day(frame, app, day, body),
         other => draw_fetch_state(frame, app, body, other, "the timetable"),
     }
+}
+
+// ───────────────────────────── week grid ─────────────────────────────
+
+/// `14 – 20 Dec 2026`, `30 Nov – 6 Dec 2026`, `28 Dec 2026 – 3 Jan 2027`.
+fn week_range_label(monday: NaiveDate) -> String {
+    let sunday = monday + chrono::Duration::days(6);
+    let left = if monday.year() != sunday.year() {
+        monday.format("%-d %b %Y")
+    } else if monday.month() != sunday.month() {
+        monday.format("%-d %b")
+    } else {
+        monday.format("%-d")
+    };
+    format!("{left} – {}", sunday.format("%-d %b %Y"))
+}
+
+fn week_tag(monday: NaiveDate, today: NaiveDate) -> Span<'static> {
+    match (monday - week_monday(today)).num_days() / 7 {
+        0 => Span::styled("This week", accent().add_modifier(Modifier::BOLD)),
+        1 => Span::styled("Next week", soft()),
+        -1 => Span::styled("Last week", soft()),
+        n if n > 0 => Span::styled(format!("in {n} weeks"), muted()),
+        n => Span::styled(format!("{} weeks ago", -n), muted()),
+    }
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// `12 classes · 1 cancelled · 2 holidays` (long) or `12 classes` (short).
+fn week_summaries(week: &WeekTimetable) -> Vec<Line<'static>> {
+    if week.is_empty() {
+        return vec![Line::from(Span::styled("Free week", muted()))];
+    }
+    let mut parts = vec![plural(week.class_count(), "class", "classes")];
+    if week.cancelled_count() > 0 {
+        parts.push(format!("{} cancelled", week.cancelled_count()));
+    }
+    if week.holiday_days() > 0 {
+        parts.push(plural(week.holiday_days(), "holiday", "holidays"));
+    }
+    let long = Line::from(Span::styled(parts.join("  ·  "), muted()));
+    let short = Line::from(Span::styled(parts[0].clone(), muted()));
+    vec![long, short]
+}
+
+fn draw_week_mode(frame: &mut Frame, app: &App, area: Rect) {
+    let monday = week_monday(app.tt_date);
+    let today = app.now().date();
+    let nav = vec![
+        Span::styled("◂  ", accent()),
+        Span::styled(week_range_label(monday), strong()),
+        Span::styled("  ▸", accent()),
+    ];
+    let extra = vec![Span::raw("   "), week_tag(monday, today)];
+    let state = app.week_state();
+    let refreshing = app.wk_inflight.contains(&monday) && matches!(state, Fetch::Ready(_));
+    let summaries = match &state {
+        _ if refreshing => vec![refreshing_line(app)],
+        Fetch::Ready(week) => week_summaries(week),
+        _ => Vec::new(),
+    };
+    draw_tt_header(frame, app, area, nav, extra, &summaries);
+
+    let body = body_below(area, 2);
+    match &state {
+        Fetch::Ready(week) => draw_week(frame, app, week, body),
+        other => draw_fetch_state(frame, app, body, other, "the week"),
+    }
+}
+
+/// Where the grid's columns sit (x offsets relative to the grid's left edge).
+struct WeekColumns {
+    time_w: u16,
+    first_x: u16,
+    col_w: u16,
+}
+
+impl WeekColumns {
+    fn new(width: u16, time_w: u16, days: usize) -> Self {
+        let first_x = time_w + 2;
+        let col_w = (width.saturating_sub(first_x) / days.max(1) as u16).max(2);
+        Self { time_w, first_x, col_w }
+    }
+
+    /// The text width of a day cell (one column of air on its right).
+    fn cell_w(&self) -> usize {
+        self.col_w.saturating_sub(1).max(1) as usize
+    }
+
+    fn cell(&self, i: usize, y: u16, origin_x: u16) -> Rect {
+        Rect::new(origin_x + self.first_x + i as u16 * self.col_w, y, self.cell_w() as u16, 1)
+    }
+}
+
+/// `▸ Thu 17 ●` — the selected day gets the arrow, today the dot; markers tighten, then drop,
+/// when the column is narrow.
+fn week_day_header(date: NaiveDate, selected: bool, today: bool, holiday: bool, w: usize) -> Line<'static> {
+    let label = date.format("%a %-d").to_string();
+    let style = if selected {
+        accent().add_modifier(Modifier::BOLD)
+    } else if holiday {
+        Style::default().fg(WARN)
+    } else if today {
+        Style::default().fg(OK).add_modifier(Modifier::BOLD)
+    } else {
+        soft()
+    };
+    let mut pre = if selected { "▸ " } else { "" };
+    let mut post = if today { " ●" } else { "" };
+    let n = |p: &str, q: &str| p.chars().count() + label.chars().count() + q.chars().count();
+    if n(pre, post) > w {
+        pre = pre.trim_end();
+        post = post.trim_start();
+    }
+    if n(pre, post) > w {
+        post = "";
+    }
+    if n(pre, post) > w {
+        pre = "";
+    }
+    Line::from(vec![
+        Span::styled(pre, accent()),
+        Span::styled(truncate(&label, w), style),
+        Span::styled(post, Style::default().fg(OK)),
+    ])
+}
+
+/// `9:00 AM` (narrow) or `9:00–9:50` (wide).
+fn week_slot_label(slot: &WeekSlot, wide: bool) -> String {
+    match (slot.start, slot.end) {
+        (Some(s), Some(e)) if wide => format!("{}–{}", s.format("%-I:%M"), e.format("%-I:%M")),
+        (Some(s), _) => fmt_clock(s),
+        _ => "—".to_string(),
+    }
+}
+
+/// Cuts a run of spans to `max` columns, ending with `…` when something was dropped.
+fn fit_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
+    let total: usize = spans.iter().map(Span::width).sum();
+    if total <= max {
+        return spans;
+    }
+    let mut out = Vec::new();
+    let mut room = max.saturating_sub(1);
+    for sp in spans {
+        let w = sp.width();
+        if w <= room {
+            room -= w;
+            out.push(sp);
+        } else {
+            let cut: String = sp.content.chars().take(room).collect();
+            out.push(Span::styled(cut, sp.style));
+            break;
+        }
+    }
+    out.push(Span::styled("…", muted()));
+    out
+}
+
+/// The selected day in words, its holiday, and every class with its full title — so a
+/// truncated grid cell is never a mystery.
+fn draw_week_detail(frame: &mut Frame, app: &App, week: &WeekTimetable, area: Rect) {
+    if area.height == 0 {
+        return;
+    }
+    let sel = app.tt_date;
+    let now = app.now();
+    let classes: Vec<_> = week.classes_on(sel).collect();
+    let holidays: Vec<_> = week.holidays_on(sel).collect();
+    let live = classes.iter().filter(|c| !c.is_cancelled()).count();
+    let cancelled = classes.len() - live;
+
+    let mut head = vec![
+        Span::styled("▸ ", accent()),
+        Span::styled(sel.format("%a, %-d %b %Y").to_string(), strong()),
+        Span::raw("   "),
+        day_tag(sel, now.date()),
+    ];
+    if let Some(h) = holidays.first() {
+        head.push(Span::styled("  ·  ", muted()));
+        head.push(Span::styled(h.title.clone(), Style::default().fg(WARN)));
+        if holidays.len() > 1 {
+            head.push(Span::styled(format!(" +{}", holidays.len() - 1), muted()));
+        }
+    }
+    if !classes.is_empty() {
+        let mut count = plural(live, "class", "classes");
+        if cancelled > 0 {
+            count.push_str(&format!(" · {cancelled} cancelled"));
+        }
+        head.push(Span::styled(format!("  ·  {count}"), muted()));
+    }
+    let hint = Line::from(vec![
+        Span::styled("↵", soft().add_modifier(Modifier::BOLD)),
+        Span::styled(" open day", muted()),
+    ]);
+    let width = area.width as usize;
+    let head_room = width.saturating_sub(hint.width() + 2);
+    let r1 = Rect { height: 1, ..area };
+    frame.render_widget(Paragraph::new(Line::from(fit_spans(head, head_room))), r1);
+    frame.render_widget(Paragraph::new(hint).alignment(Alignment::Right), r1);
+
+    if area.height < 2 {
+        return;
+    }
+    let mut spans: Vec<Span<'static>> = vec![Span::raw("  ")];
+    if classes.is_empty() {
+        let text = if holidays.is_empty() { "No classes scheduled." } else { "No classes — holiday." };
+        spans.push(Span::styled(text, muted()));
+    }
+    for (i, c) in classes.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled("  ·  ", muted()));
+        }
+        if let Some(t) = c.start_time() {
+            spans.push(Span::styled(format!("{} ", t.format("%-I:%M")), muted()));
+        }
+        let style = if c.is_cancelled() {
+            muted().add_modifier(Modifier::CROSSED_OUT)
+        } else if c.is_live(now) {
+            Style::default().fg(OK).add_modifier(Modifier::BOLD)
+        } else {
+            soft()
+        };
+        spans.push(Span::styled(c.display_title().to_string(), style));
+    }
+    let r2 = Rect { y: area.y + 1, height: 1, ..area };
+    frame.render_widget(Paragraph::new(Line::from(fit_spans(spans, width))), r2);
+}
+
+/// Mon–Sat (+ Sun) grid: a fixed header row, an all-day lane for holidays, then one row per
+/// start time (two lines each when there's room: title, then room), scrolling vertically.
+fn draw_week(frame: &mut Frame, app: &App, week: &WeekTimetable, area: Rect) {
+    let now = app.now();
+    let sel = app.tt_date;
+    let wide = area.width >= 100;
+    let [grid, _, strip] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1), Constraint::Length(2)]).areas(area);
+    draw_week_detail(frame, app, week, strip);
+
+    if week.is_empty() {
+        app.wk_capacity.set(usize::MAX);
+        empty_state(
+            frame,
+            grid,
+            vec![
+                Line::from(Span::styled("No classes scheduled this week.", soft())),
+                Line::default(),
+                Line::from(Span::styled("← → days  ·  [ ] weeks  ·  w day view", muted())),
+            ],
+        );
+        return;
+    }
+
+    let days = week.visible_days(sel);
+    let slots = week.slots();
+    let has_holidays = days.iter().any(|d| week.is_holiday(*d));
+    let head_h = 2 + has_holidays as u16;
+    let rows_area = body_below(grid, head_h);
+    let avail = rows_area.height as usize;
+    // Title + room + a blank line when there's plenty of room, title + room, else title only.
+    let per = match slots.len() {
+        n if n * 3 - 1 <= avail => 3,
+        n if n * 2 <= avail => 2,
+        _ => 1,
+    };
+    let content_h = (slots.len() * per).saturating_sub(per / 3);
+    let cap = if content_h <= avail { slots.len() } else { (avail / per).max(1) };
+    app.wk_capacity.set(cap);
+    let scroll = app.wk_scroll.min(slots.len().saturating_sub(cap));
+    let (mut view, width) = scroll_view(rows_area, content_h);
+    let cols = WeekColumns::new(width, if wide { 11 } else { 8 }, days.len());
+    let cw = cols.cell_w();
+    let today_live = week.classes_on(now.date()).any(|c| c.is_live(now));
+
+    // Header: TIME + day names, then a rule that lights up under the selected day.
+    let x0 = grid.x;
+    frame.render_widget(
+        Paragraph::new(Span::styled(format!("{:>w$}", "TIME", w = cols.time_w as usize), muted())),
+        Rect::new(x0, grid.y, cols.time_w, 1),
+    );
+    let mut rule = vec![Span::styled("─".repeat(cols.first_x as usize), muted())];
+    for (i, d) in days.iter().enumerate() {
+        let header = week_day_header(*d, *d == sel, *d == now.date(), week.is_holiday(*d), cw);
+        frame.render_widget(Paragraph::new(header), cols.cell(i, grid.y, x0));
+        let seg = if *d == sel { accent().add_modifier(Modifier::BOLD) } else { muted() };
+        rule.push(Span::styled("─".repeat(cw), seg));
+        rule.push(Span::styled("─".repeat((cols.col_w as usize).saturating_sub(cw)), muted()));
+    }
+    let rule_w = (cols.first_x + cols.col_w * days.len() as u16).min(grid.width);
+    frame.render_widget(Paragraph::new(Line::from(fit_spans(rule, rule_w as usize))), Rect::new(x0, grid.y + 1, rule_w, 1));
+
+    // All-day lane.
+    if has_holidays {
+        let y = grid.y + 2;
+        frame.render_widget(
+            Paragraph::new(Span::styled(format!("{:>w$}", "all day", w = cols.time_w as usize), muted())),
+            Rect::new(x0, y, cols.time_w, 1),
+        );
+        for (i, d) in days.iter().enumerate() {
+            let hols: Vec<_> = week.holidays_on(*d).collect();
+            if let Some(h) = hols.first() {
+                let more = if hols.len() > 1 { format!(" +{}", hols.len() - 1) } else { String::new() };
+                let text = format!("{}{more}", truncate(&h.title, cw.saturating_sub(more.chars().count()).max(1)));
+                frame.render_widget(
+                    Paragraph::new(Span::styled(truncate(&text, cw), Style::default().fg(WARN))),
+                    cols.cell(i, y, x0),
+                );
+            }
+        }
+    }
+
+    // Time-slot rows.
+    for (r, slot) in slots.iter().enumerate() {
+        let y = (r * per) as u16;
+        let slot_live = today_live
+            && week.cell(now.date(), slot).iter().any(|c| c.is_live(now))
+            && days.contains(&now.date());
+        let time_style = if slot_live { Style::default().fg(OK).add_modifier(Modifier::BOLD) } else { soft() };
+        view.render_widget(
+            Paragraph::new(Span::styled(
+                format!("{:>w$}", truncate(&week_slot_label(slot, wide), cols.time_w as usize), w = cols.time_w as usize),
+                time_style,
+            )),
+            Rect::new(0, y, cols.time_w, 1),
+        );
+        for (i, d) in days.iter().enumerate() {
+            let cell = week.cell(*d, slot);
+            let r1 = cols.cell(i, y, 0);
+            let Some(first) = cell.iter().find(|c| !c.is_cancelled()).or(cell.first()) else {
+                continue;
+            };
+            let more = if cell.len() > 1 { format!(" +{}", cell.len() - 1) } else { String::new() };
+            let title = truncate(first.display_title(), cw.saturating_sub(more.chars().count()).max(1));
+            let style = if first.is_cancelled() {
+                muted().add_modifier(Modifier::CROSSED_OUT)
+            } else if first.is_live(now) {
+                Style::default().fg(OK).add_modifier(Modifier::BOLD)
+            } else if *d == sel {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                soft()
+            };
+            view.render_widget(
+                Paragraph::new(Line::from(vec![Span::styled(title, style), Span::styled(more, muted())])),
+                r1,
+            );
+            if per >= 2 {
+                let sub = if first.is_cancelled() {
+                    "cancelled".to_string()
+                } else if !first.location.is_empty() {
+                    first.location.clone()
+                } else {
+                    first.staff.clone()
+                };
+                view.render_widget(
+                    Paragraph::new(Span::styled(truncate(&sub, cw), muted())),
+                    Rect { y: y + 1, ..r1 },
+                );
+            }
+        }
+    }
+    let mut state = ScrollViewState::with_offset(Position::new(0, (scroll * per) as u16));
+    frame.render_stateful_widget(view, rows_area, &mut state);
 }
 
 // ───────────────────────────── attendance view ─────────────────────────────
@@ -2549,11 +2992,14 @@ fn help_group(view: View) -> (&'static str, &'static [(&'static str, &'static st
         View::Timetable => (
             "Timetable",
             &[
+                ("w", "toggle Day ↔ Week grid"),
                 ("← →", "previous / next day"),
                 ("[ ]  shift ← →", "back / ahead a week"),
                 ("t", "jump to today"),
-                ("↑ ↓", "scroll the day"),
-                ("r", "refresh this day"),
+                ("↑ ↓  j k", "scroll the day / week"),
+                ("week  pgup pgdn", "scroll the grid a page"),
+                ("week  ↵", "open the selected day"),
+                ("r", "refresh the day / week"),
             ],
         ),
         View::Attendance => (
@@ -2619,7 +3065,7 @@ mod tests {
     use crate::academics::{AttendanceLogEntry, Holiday};
     use crate::app::tests::{leave_rec, record, signed_in, test_app, thu};
     use crate::app::{AttendanceLogView, LogEntry, View};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -2887,6 +3333,238 @@ mod tests {
         app.config.from_time = "11:30 PM".into();
         app.defaults_field = DefaultsField::Reason;
         assert!(render(&app, 80, 24).contains("before From time"));
+    }
+
+    fn with_week(mut app: App) -> App {
+        let week = WeekTimetable::from_output(&crate::academics::tests::sample_week_output(), week_monday(thu())).unwrap();
+        app.wk_cache.insert(week.monday, week);
+        app.view = View::Timetable;
+        app.tt_mode = TtMode::Week;
+        app
+    }
+
+    /// Buffer cell where `needle` first starts (rows are scanned as text; grid text is single-width).
+    fn find(buf: &Buffer, needle: &str) -> Option<(u16, u16)> {
+        let area = buf.area;
+        for y in 0..area.height {
+            let row: Vec<String> = (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect();
+            let line: String = row.concat();
+            if let Some(byte) = line.find(needle) {
+                // Map the byte offset back to a cell index.
+                let mut acc = 0;
+                for (x, sym) in row.iter().enumerate() {
+                    if acc == byte {
+                        return Some((x as u16, y));
+                    }
+                    acc += sym.len();
+                }
+            }
+        }
+        None
+    }
+
+    fn render_buf(app: &App, w: u16, h: u16) -> Buffer {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        term.backend().buffer().clone()
+    }
+
+    #[test]
+    fn week_grid_renders_classes_holidays_and_detail_strip() {
+        let app = with_week(populated());
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            // Header: week range, tag, switcher.
+            assert!(s.contains("◂  14 – 20 Dec 2026  ▸") && s.contains("This week"), "{w}x{h}\n{s}");
+            assert!(s.contains("Day · Week") && s.contains(" w "), "{s}");
+            assert!(s.contains("6 classes"), "{s}");
+            // Columns: Mon–Sat; Sunday hidden (no class, not selected); selected + today markers.
+            for d in ["Mon 14", "Tue 15", "Wed 16", "Fri 18", "Sat 19", "TIME"] {
+                assert!(s.contains(d), "{d}\n{s}");
+            }
+            assert!(s.contains("▸ Thu 17 ●"), "{s}");
+            assert!(!s.contains("Sun 20"), "{s}");
+            // All-day lane with holidays.
+            assert!(s.contains("all day") && s.contains("Founders'") && s.contains("Tech Fest"), "{s}");
+            // Slots and truncated titles.
+            assert!(s.contains("Data Stru") && s.contains("Discrete") && s.contains("Saturday"), "{s}");
+            // Detail strip: date in words + full, untruncated titles.
+            assert!(s.contains("▸ Thu, 17 Dec 2026") && s.contains("2 classes · 1 cancelled"), "{s}");
+            assert!(s.contains("9:00 Data Structures") && s.contains("2:00 Compiler Design Lab"), "{s}");
+            assert!(s.contains("↵ open day"));
+            assert!(footer(&s).contains("day") && footer(&s).contains("quit"), "{}", footer(&s));
+            assert!(!s.contains("▼"), "a normal week fits without scrolling\n{s}");
+        }
+        // Narrow: start time only; wide: range, full summary and room line.
+        let narrow = render(&app, 80, 24);
+        assert!(narrow.contains("9:00 AM") && narrow.contains("2:00 PM") && !narrow.contains("9:00–9:50"), "{narrow}");
+        let wide = render(&app, 120, 36);
+        assert!(wide.contains("9:00–9:50") && wide.contains("10:00–10:50") && wide.contains("2:00–3:30"), "{wide}");
+        assert!(wide.contains("6 classes  ·  1 cancelled  ·  4 holidays"), "{wide}");
+        assert!(wide.contains("Seminar Hall") && wide.contains("cancelled"), "{wide}");
+        assert!(footer(&wide).contains("w day view") && footer(&wide).contains("↵ open day"), "{}", footer(&wide));
+    }
+
+    #[test]
+    fn week_grid_styles_live_cancelled_and_selected() {
+        let app = with_week(populated()); // Thu 9:20 → Data Structures is live
+        for (w, h) in SIZES {
+            let buf = render_buf(&app, w, h);
+            let header = find(&buf, "▸ Thu 17").unwrap();
+            assert_eq!(buf[header].fg, ACCENT, "selected day header is accented");
+            // Thursday's Data Structures cell (same column as the Thu header) is live → green.
+            let (x, _) = header;
+            let row = (0..buf.area.height)
+                .find(|&y| (x..x + 4).map(|i| buf[(i, y)].symbol()).collect::<String>() == "Data")
+                .expect("Thu DS cell");
+            assert_eq!(buf[(x, row)].fg, OK, "{w}x{h}: live class is green");
+            assert!(buf[(x, row)].modifier.contains(Modifier::BOLD));
+            // Its time label is green too.
+            let t = find(&buf, if w >= 120 { "9:00–9:50" } else { "9:00 AM" }).unwrap();
+            assert_eq!(buf[t].fg, OK);
+            // Cancelled Discrete Maths on Thursday: muted + crossed out.
+            let cancelled = (0..buf.area.height)
+                .find(|&y| (x..x + 4).map(|i| buf[(i, y)].symbol()).collect::<String>() == "Disc")
+                .expect("Thu cancelled cell");
+            assert!(buf[(x, cancelled)].modifier.contains(Modifier::CROSSED_OUT));
+            assert_eq!(buf[(x, cancelled)].fg, MUTED);
+            // Holiday header (Wed) is amber; holiday lane text is amber.
+            assert_eq!(buf[find(&buf, "Wed 16").unwrap()].fg, WARN);
+            assert_eq!(buf[find(&buf, "Founders").unwrap()].fg, WARN);
+        }
+        // Another week: no live highlight, no today marker.
+        let mut app = app;
+        app.tt_date = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        let next = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let out = json!({"data": [[{"_id": "n1", "start": "2026-12-24T09:00:00Z", "end": "2026-12-24T09:50:00Z",
+                                    "title": "Data Structures"}], [], []]});
+        app.wk_cache.insert(next, WeekTimetable::from_output(&out, next).unwrap());
+        let buf = render_buf(&app, 80, 24);
+        let s = text(&buf);
+        let grid: String = s.lines().take(8).collect::<Vec<_>>().join("\n");
+        assert!(s.contains("Next week") && s.contains("▸ Thu 24") && !grid.contains("●"), "{s}");
+        let cell = find(&buf, "Data Stru").unwrap();
+        assert_eq!(buf[cell].fg, Color::Reset, "selected-day class is plain bold, not live green");
+        assert!(buf[cell].modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn week_grid_shows_sunday_when_selected_or_busy() {
+        let mut app = with_week(populated());
+        app.tt_date = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            assert!(s.contains("Sun 20") && s.contains("Mon 14") && s.contains("Thu 17"), "{w}x{h}\n{s}");
+            assert!(s.contains("Sun, 20 Dec 2026") && s.contains("No classes scheduled."), "{s}");
+        }
+        // A Sunday class shows the column even when Thursday is selected.
+        app.tt_date = thu();
+        let mon = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let mut out = crate::academics::tests::sample_week_output();
+        out["data"][1].as_array_mut().unwrap().push(json!({
+            "_id": "sun1", "start": "2026-12-20T10:00:00Z", "end": "2026-12-20T11:00:00Z", "title": "Sunday Workshop"
+        }));
+        app.wk_cache.insert(mon, WeekTimetable::from_output(&out, mon).unwrap());
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            assert!(s.contains("Sun 20") && s.contains("Sat 19"), "{w}x{h}\n{s}");
+            // Seven columns: at 80 wide the markers tighten (`▸Thu 17●`), at 120 they keep their space.
+            assert!(s.contains(if w >= 120 { "▸ Thu 17 ●" } else { "▸Thu 17●" }), "{s}");
+            assert!(s.contains("Sunday"), "{s}");
+        }
+    }
+
+    #[test]
+    fn week_grid_empty_loading_error_and_signed_out() {
+        let mut app = with_week(populated());
+        let mon = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        app.wk_cache.insert(mon, WeekTimetable { monday: mon, ..WeekTimetable::default() });
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            assert!(s.contains("No classes scheduled this week.") && s.contains("Free week"), "{w}x{h}\n{s}");
+            assert!(s.contains("Thu, 17 Dec 2026"), "the detail strip still names the day\n{s}");
+        }
+        app.wk_cache.clear();
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            assert!(s.contains("Loading the week") && s.contains("14 – 20 Dec 2026"), "{s}");
+            assert!(s.contains("Day · Week"), "{s}");
+        }
+        app.wk_errors.insert(mon, "HTTP 500 on POST /api/Timetable/get".into());
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            assert!(s.contains("Couldn't load the week") && s.contains("try again"), "{s}");
+        }
+        app.wk_inflight.insert(mon);
+        app.wk_cache.insert(mon, WeekTimetable::from_output(&crate::academics::tests::sample_week_output(), mon).unwrap());
+        assert!(render(&app, 120, 36).contains("refreshing"));
+        app.ctx = None;
+        app.wk_cache.clear();
+        assert!(render(&app, 80, 24).contains("Not signed in"));
+        // Year-boundary label.
+        let mut app = with_week(populated());
+        app.tt_date = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let s = render(&app, 120, 36);
+        assert!(s.contains("28 Dec 2026 – 3 Jan 2027") && s.contains("in 2 weeks"), "{s}");
+        app.tt_date = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        assert!(render(&app, 120, 36).contains("30 Nov – 6 Dec 2026"));
+    }
+
+    #[test]
+    fn week_grid_scrolls_long_weeks_with_scrollbar() {
+        let mut app = with_week(populated());
+        let mon = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let classes: Vec<Value> = (0..14u32)
+            .map(|i| {
+                json!({
+                    "_id": format!("x{i}"), "title": format!("Subject {i}"), "Location": "Room",
+                    "start": format!("2026-12-15T{:02}:{:02}:00Z", 7 + i / 2, (i % 2) * 30),
+                    "end": format!("2026-12-15T{:02}:{:02}:00Z", 7 + i / 2, (i % 2) * 30 + 25)
+                })
+            })
+            .collect();
+        let week = WeekTimetable::from_output(&json!({"data": [classes, null, null]}), mon).unwrap();
+        assert_eq!(week.slots().len(), 14);
+        app.wk_cache.insert(mon, week);
+        app.tt_date = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        app.now_override = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap().and_hms_opt(6, 0, 0);
+        let s = render(&app, 80, 24);
+        assert!(s.contains("7:00 AM") && s.contains("Subject 0") && !s.contains("1:30 PM"), "{s}");
+        assert!(s.contains("▲") && s.contains("▼") && s.contains("█"), "scrollbar\n{s}");
+        assert!(s.contains("Mon 14") && s.contains("▸Tue 15●") && s.contains("Sat 19"), "columns still fit\n{s}");
+        let cap = app.wk_capacity.get();
+        assert!((1..14).contains(&cap), "capacity {cap}");
+        // Scrolled to the end (and clamped).
+        app.wk_scroll = 50;
+        let s = render(&app, 80, 24);
+        assert!(s.contains("1:30 PM") && !s.contains("7:00 AM"), "{s}");
+        assert!(s.contains("Mon 14"), "header stays put while scrolling\n{s}");
+        // 120x36 fits all fourteen (one line each), no scrollbar.
+        app.wk_scroll = 0;
+        let s = render(&app, 120, 36);
+        assert!(s.contains("7:00–7:25") && s.contains("1:30–1:55") && !s.contains("▼"), "{s}");
+        assert_eq!(app.wk_capacity.get(), 14);
+    }
+
+    #[test]
+    fn timetable_header_switcher_and_help_mention_week() {
+        let mut app = with_timetable(populated());
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            assert!(s.contains("Day · Week") && s.contains("3 classes"), "{w}x{h}\n{s}");
+            let buf = render_buf(&app, w, h);
+            let day = find(&buf, "Day · Week").unwrap();
+            assert_eq!(buf[day].bg, ACCENT, "Day is the active pill");
+        }
+        assert!(footer(&render(&app, 120, 36)).contains("w week view"));
+        app.show_help = true;
+        let s = render(&app, 120, 36);
+        assert!(s.contains("toggle Day ↔ Week grid") && s.contains("open the selected day"), "{s}");
+        app.tt_mode = TtMode::Week;
+        app.show_help = false;
+        let buf = render_buf(&app, 80, 24);
+        let week = find(&buf, "Week ").unwrap();
+        assert_eq!(buf[week].bg, ACCENT, "Week is the active pill");
     }
 
     #[test]

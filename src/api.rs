@@ -1,4 +1,6 @@
-use crate::academics::{AttendanceLogEntry, AttendanceSummary, DayTimetable, Period, value_to_string};
+use crate::academics::{
+    AttendanceLogEntry, AttendanceSummary, DayTimetable, Period, WeekTimetable, value_to_string, week_monday,
+};
 use crate::leave::{self, LeaveApplyPayload, LeaveRecord, LeaveType};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::{Local, NaiveDate, NaiveTime};
@@ -85,6 +87,26 @@ pub fn timetable_body(ctx: &SessionContext, date: NaiveDate, user_time: &str) ->
         "end": day,
         "usrTime": user_time,
         "schdlTyp": "slctdSchdl",
+        "isShowCancelledPeriod": true,
+        "isFromTt": true
+    })
+}
+
+/// `/api/Timetable/get` request for the whole Monday–Sunday week containing `date`
+/// (`showCurWeek`, what MyCamu's own weekly view sends).
+pub fn week_timetable_body(ctx: &SessionContext, date: NaiveDate) -> Value {
+    let monday = week_monday(date);
+    let sunday = monday + chrono::Duration::days(6);
+    json!({
+        "PrID": ctx.pr_id,
+        "CrID": ctx.cr_id,
+        "AcYr": ctx.ac_yr,
+        "DeptID": ctx.dept_id,
+        "SemID": ctx.sem_id,
+        "SecID": ctx.sec_id,
+        "start": monday.format("%Y-%m-%d").to_string(),
+        "end": sunday.format("%Y-%m-%d").to_string(),
+        "schdlTyp": "showCurWeek",
         "isShowCancelledPeriod": true,
         "isFromTt": true
     })
@@ -612,6 +634,12 @@ impl CamuClient {
         DayTimetable::from_output(&output)
     }
 
+    /// The Monday–Sunday week containing `date` (classes + holidays).
+    pub fn get_week_timetable(&self, ctx: &SessionContext, date: NaiveDate) -> Result<WeekTimetable, String> {
+        let output = self.post_output("/api/Timetable/get", &week_timetable_body(ctx, date))?;
+        WeekTimetable::from_output(&output, week_monday(date))
+    }
+
     /// Overall, monthly and subject-wise attendance.
     pub fn get_attendance(&self, ctx: &SessionContext) -> Result<AttendanceSummary, String> {
         let output = self.post_output("/api/Attendance/getDtaForStupage", &attendance_body(ctx))?;
@@ -1099,6 +1127,33 @@ mod tests {
             attendance_log_body(&ctx, "SUB9"),
             json!({"CmProgID": "CMP1", "isFE": false, "AttenTy": ["PerAtt"], "SubID": "SUB9"})
         );
+    }
+
+    #[test]
+    fn week_timetable_body_spans_monday_to_sunday() {
+        let ctx = program_ctx();
+        let expected = json!({
+            "PrID": "PR1", "CrID": "CR1", "AcYr": "2026", "DeptID": "D1", "SemID": "SEM5", "SecID": "SECA",
+            "start": "2026-12-14", "end": "2026-12-20",
+            "schdlTyp": "showCurWeek", "isShowCancelledPeriod": true, "isFromTt": true
+        });
+        // Any day of the week asks for the same Monday..Sunday range.
+        for day in 14..=20 {
+            let d = NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+            assert_eq!(week_timetable_body(&ctx, d), expected, "Dec {day}");
+        }
+        // A week that straddles the new year.
+        let body = week_timetable_body(&ctx, NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
+        assert_eq!((body["start"].as_str(), body["end"].as_str()), (Some("2026-12-28"), Some("2027-01-03")));
+        assert!(body.get("usrTime").is_none() && body.get("getUniqPrds").is_none());
+    }
+
+    #[test]
+    fn get_week_timetable_reports_network_errors_offline() {
+        // A closed local port: proves the call path without touching MyCamu.
+        let client = CamuClient::new("http://127.0.0.1:9").unwrap();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        assert!(client.get_week_timetable(&program_ctx(), d).is_err());
     }
 
     #[test]

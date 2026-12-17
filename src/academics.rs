@@ -4,7 +4,7 @@
 //! are sometimes `null`), so every field here deserializes leniently and defaults.
 
 use crate::api::parse_flexible_time;
-use chrono::{NaiveDate, NaiveTime, Timelike};
+use chrono::{Datelike, NaiveDate, NaiveTime, Timelike};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
@@ -364,6 +364,242 @@ impl DayTimetable {
     }
 }
 
+// ───────────────────────────── weekly timetable ─────────────────────────────
+
+/// The Monday of `date`'s week (weeks run Monday → Sunday).
+pub fn week_monday(date: NaiveDate) -> NaiveDate {
+    date - chrono::Duration::days(date.weekday().num_days_from_monday() as i64)
+}
+
+/// Seconds dropped, so `09:00:00` and `09:00` land in the same grid row.
+fn minute_of(t: NaiveTime) -> NaiveTime {
+    NaiveTime::from_hms_opt(t.hour(), t.minute(), 0).unwrap_or(t)
+}
+
+/// One scheduled class from the weekly (`showCurWeek`) timetable.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct WeekClass {
+    #[serde(rename = "_id", default, deserialize_with = "de_str")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_str")]
+    pub start: String,
+    #[serde(default, deserialize_with = "de_str")]
+    pub end: String,
+    #[serde(rename = "FrTime", default, deserialize_with = "de_str")]
+    pub fr_time: String,
+    #[serde(rename = "ToTime", default, deserialize_with = "de_str")]
+    pub to_time: String,
+    #[serde(default, deserialize_with = "de_str")]
+    pub title: String,
+    #[serde(rename = "SubNa", default, deserialize_with = "de_str")]
+    pub subject: String,
+    #[serde(rename = "StFl", default, deserialize_with = "de_str")]
+    pub status_flag: String,
+    #[serde(rename = "Location", default, deserialize_with = "de_str")]
+    pub location: String,
+    #[serde(rename = "StaffNm", default, deserialize_with = "de_str")]
+    pub staff: String,
+}
+
+impl WeekClass {
+    pub fn date(&self) -> Option<NaiveDate> {
+        parse_day(&self.start).or_else(|| parse_day(&self.end))
+    }
+
+    /// `FrTime`, else the time part of `start`.
+    pub fn start_time(&self) -> Option<NaiveTime> {
+        parse_clock(&self.fr_time).or_else(|| iso_wall_clock(&self.start)).map(minute_of)
+    }
+
+    /// `ToTime`, else the time part of `end`.
+    pub fn end_time(&self) -> Option<NaiveTime> {
+        parse_clock(&self.to_time).or_else(|| iso_wall_clock(&self.end)).map(minute_of)
+    }
+
+    /// `title`, falling back to `SubNa`.
+    pub fn display_title(&self) -> &str {
+        if !self.title.is_empty() {
+            &self.title
+        } else if !self.subject.is_empty() {
+            &self.subject
+        } else {
+            "Untitled class"
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.status_flag.eq_ignore_ascii_case("C")
+    }
+
+    /// `start ≤ now < end` on the class's own day.
+    pub fn is_live(&self, now: chrono::NaiveDateTime) -> bool {
+        !self.is_cancelled()
+            && self.date() == Some(now.date())
+            && matches!((self.start_time(), self.end_time()), (Some(s), Some(e)) if s <= now.time() && now.time() < e)
+    }
+}
+
+/// A holiday / all-day event (`data[2]`), spanning `start..=end`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+struct RawWeekHoliday {
+    #[serde(default, deserialize_with = "de_str")]
+    start: String,
+    #[serde(default, deserialize_with = "de_str")]
+    end: String,
+    #[serde(default, deserialize_with = "de_str")]
+    title: String,
+}
+
+/// One day of a holiday, already clamped to the week.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DayHoliday {
+    pub date: NaiveDate,
+    pub title: String,
+}
+
+/// A grid row: every class starting at `start` (its label uses the shortest `end`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeekSlot {
+    pub start: Option<NaiveTime>,
+    pub end: Option<NaiveTime>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WeekTimetable {
+    pub monday: NaiveDate,
+    /// Primary + secondary classes, sorted by day then start time.
+    pub classes: Vec<WeekClass>,
+    pub holidays: Vec<DayHoliday>,
+}
+
+/// The objects in one `data[i]` element (`null` / missing → none, a lone object → one).
+fn week_items<T: serde::de::DeserializeOwned>(v: Option<&Value>) -> Vec<T> {
+    match v {
+        Some(Value::Array(items)) => items.iter().filter_map(|i| serde_json::from_value(i.clone()).ok()).collect(),
+        Some(o @ Value::Object(_)) => serde_json::from_value(o.clone()).ok().into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+impl WeekTimetable {
+    /// Parses `/api/Timetable/get` (`showCurWeek`): `output.data = [primary, secondary, holidays]`.
+    pub fn from_output(output: &Value, monday: NaiveDate) -> Result<Self, String> {
+        check_errors(output, "Weekly timetable")?;
+        let data = match output.get("data") {
+            Some(Value::Array(a)) => a.as_slice(),
+            _ => &[],
+        };
+        let sunday = monday + chrono::Duration::days(6);
+        let mut classes: Vec<WeekClass> = Vec::new();
+        for c in week_items::<WeekClass>(data.first()).into_iter().chain(week_items(data.get(1))) {
+            if c.date().is_none() {
+                continue;
+            }
+            let dup = classes.iter().any(|o| {
+                if !c.id.is_empty() {
+                    o.id == c.id
+                } else {
+                    o.id.is_empty()
+                        && o.date() == c.date()
+                        && o.start_time() == c.start_time()
+                        && o.display_title() == c.display_title()
+                }
+            });
+            if !dup {
+                classes.push(c);
+            }
+        }
+        classes.sort_by_key(|c| (c.date(), c.start_time().is_none(), c.start_time()));
+
+        let mut holidays = Vec::new();
+        for h in week_items::<RawWeekHoliday>(data.get(2)) {
+            let Some(from) = parse_day(&h.start) else {
+                continue;
+            };
+            let to = parse_day(&h.end).filter(|e| *e > from).unwrap_or(from);
+            let title = if h.title.is_empty() { "Holiday".to_string() } else { h.title };
+            let (lo, hi) = (from.max(monday), to.min(sunday));
+            let mut d = lo;
+            while d <= hi {
+                if !holidays.iter().any(|x: &DayHoliday| x.date == d && x.title == title) {
+                    holidays.push(DayHoliday { date: d, title: title.clone() });
+                }
+                d += chrono::Duration::days(1);
+            }
+        }
+        holidays.sort_by_key(|h| h.date);
+        Ok(Self { monday, classes, holidays })
+    }
+
+    pub fn sunday(&self) -> NaiveDate {
+        self.monday + chrono::Duration::days(6)
+    }
+
+    pub fn classes_on(&self, date: NaiveDate) -> impl Iterator<Item = &WeekClass> {
+        self.classes.iter().filter(move |c| c.date() == Some(date))
+    }
+
+    pub fn holidays_on(&self, date: NaiveDate) -> impl Iterator<Item = &DayHoliday> {
+        self.holidays.iter().filter(move |h| h.date == date)
+    }
+
+    pub fn is_holiday(&self, date: NaiveDate) -> bool {
+        self.holidays_on(date).next().is_some()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.classes.is_empty() && self.holidays.is_empty()
+    }
+
+    /// Classes that aren't cancelled.
+    pub fn class_count(&self) -> usize {
+        self.classes.iter().filter(|c| !c.is_cancelled()).count()
+    }
+
+    pub fn cancelled_count(&self) -> usize {
+        self.classes.len() - self.class_count()
+    }
+
+    /// Distinct holiday days in the week.
+    pub fn holiday_days(&self) -> usize {
+        let mut days: Vec<NaiveDate> = self.holidays.iter().map(|h| h.date).collect();
+        days.dedup();
+        days.len()
+    }
+
+    /// Grid rows: one per distinct start time, sorted (classes without a time go last).
+    pub fn slots(&self) -> Vec<WeekSlot> {
+        let mut out: Vec<WeekSlot> = Vec::new();
+        for c in &self.classes {
+            let (start, end) = (c.start_time(), c.end_time());
+            match out.iter_mut().find(|s| s.start == start) {
+                Some(s) => {
+                    if end.is_some() && (s.end.is_none() || end < s.end) {
+                        s.end = end;
+                    }
+                }
+                None => out.push(WeekSlot { start, end }),
+            }
+        }
+        out.sort_by_key(|s| (s.start.is_none(), s.start));
+        out
+    }
+
+    /// The classes in one grid cell.
+    pub fn cell(&self, date: NaiveDate, slot: &WeekSlot) -> Vec<&WeekClass> {
+        self.classes_on(date).filter(|c| c.start_time() == slot.start).collect()
+    }
+
+    /// Monday–Saturday, plus Sunday when it has a class or holiday or is the selected day.
+    pub fn visible_days(&self, selected: NaiveDate) -> Vec<NaiveDate> {
+        let sun = self.sunday();
+        let with_sunday =
+            selected == sun || self.classes_on(sun).next().is_some() || self.is_holiday(sun);
+        let n = if with_sunday { 7 } else { 6 };
+        (0..n).map(|i| self.monday + chrono::Duration::days(i)).collect()
+    }
+}
+
 // ───────────────────────────── attendance ─────────────────────────────
 
 #[cfg(test)]
@@ -717,6 +953,143 @@ pub(crate) mod tests {
                 ]
             }
         })
+    }
+
+    /// Week of Mon 14 – Sun 20 Dec 2026: classes on Mon/Tue/Thu/Sat (Thu has a cancelled one
+    /// and a lab from the secondary array), a one-day holiday on Wed, a Fri–Sat event, a break
+    /// that ends on Monday, and nothing on Sunday.
+    pub fn sample_week_output() -> Value {
+        json!({
+            "data": [
+                [
+                    {"_id": "c1", "start": "2026-12-14T09:00:00.000Z", "end": "2026-12-14T09:50:00.000Z",
+                     "FrTime": "09:00 AM", "ToTime": "09:50 AM", "title": "Data Structures", "SubNa": "DS",
+                     "Location": "Lab 2", "StaffNm": "Prof. Rao"},
+                    {"_id": "c2", "start": "2026-12-14T11:00:00.000Z", "end": "2026-12-14T11:50:00.000Z",
+                     "title": "", "SubNa": "Operating Systems", "Location": "LH-204"},
+                    {"_id": "c3", "start": "2026-12-15T10:00:00", "end": "2026-12-15T10:50:00",
+                     "FrTime": "10:00", "ToTime": "10:50", "title": "Discrete Maths"},
+                    {"_id": "c4", "start": "2026-12-17T09:00:00.000Z", "end": "2026-12-17T09:50:00.000Z",
+                     "FrTime": "09:00 AM", "ToTime": "09:50 AM", "title": "Data Structures", "Location": "Lab 2"},
+                    {"_id": "c5", "start": "2026-12-17T10:00:00.000Z", "end": "2026-12-17T10:50:00.000Z",
+                     "FrTime": "10:00 AM", "ToTime": "10:50 AM", "title": "Discrete Maths", "StFl": "C"},
+                    {"_id": "c6", "start": "2026-12-19T09:00:00.000Z", "end": "2026-12-19T09:50:00.000Z",
+                     "title": "Saturday Seminar"},
+                    {"start": null, "title": "No date — skipped"}
+                ],
+                [
+                    {"_id": "c7", "start": "2026-12-17T14:00:00.000Z", "end": "2026-12-17T15:30:00.000Z",
+                     "FrTime": "02:00 PM", "ToTime": "03:30 PM", "title": "Compiler Design Lab", "Location": "Seminar Hall"},
+                    {"_id": "c4", "start": "2026-12-17T09:00:00.000Z", "title": "Data Structures (dup)"}
+                ],
+                [
+                    {"start": "2026-12-16", "end": "2026-12-16", "title": "Founders' Day"},
+                    {"start": "2026-12-18T00:00:00.000Z", "end": "2026-12-19T00:00:00.000Z", "title": "Tech Fest"},
+                    {"start": "2026-12-11", "end": "2026-12-14", "title": "Winter Break"}
+                ]
+            ]
+        })
+    }
+
+    fn mon() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, 14).unwrap()
+    }
+
+    #[test]
+    fn week_boundaries_run_monday_to_sunday() {
+        let d = |n| NaiveDate::from_ymd_opt(2026, 12, n).unwrap();
+        for day in 14..=20 {
+            assert_eq!(week_monday(d(day)), d(14), "Dec {day}");
+        }
+        assert_eq!(week_monday(d(21)), d(21));
+        assert_eq!(week_monday(d(13)), d(7));
+        // Across a year boundary.
+        assert_eq!(week_monday(NaiveDate::from_ymd_opt(2027, 1, 2).unwrap()), d(28));
+    }
+
+    #[test]
+    fn parses_week_classes_holidays_and_slots() {
+        let w = WeekTimetable::from_output(&sample_week_output(), mon()).unwrap();
+        assert_eq!(w.monday, mon());
+        assert_eq!(w.sunday(), NaiveDate::from_ymd_opt(2026, 12, 20).unwrap());
+        // Primary + secondary merged, `_id` duplicates and undated entries dropped, sorted by day/time.
+        let titles: Vec<&str> = w.classes.iter().map(WeekClass::display_title).collect();
+        assert_eq!(
+            titles,
+            [
+                "Data Structures", "Operating Systems", "Discrete Maths", "Data Structures", "Discrete Maths",
+                "Compiler Design Lab", "Saturday Seminar"
+            ]
+        );
+        assert_eq!(w.classes[1].display_title(), "Operating Systems", "empty title → SubNa");
+        // Time from FrTime (12h and 24h) or from the ISO start.
+        let t = |h, m| NaiveTime::from_hms_opt(h, m, 0);
+        assert_eq!(w.classes[1].start_time(), t(11, 0), "ISO start fallback");
+        assert_eq!(w.classes[2].start_time(), t(10, 0));
+        assert_eq!(w.classes[2].end_time(), t(10, 50));
+        assert_eq!(w.classes[5].end_time(), t(15, 30));
+        // Cancelled flag.
+        assert!(w.classes[4].is_cancelled());
+        assert_eq!((w.class_count(), w.cancelled_count()), (6, 1));
+
+        // Holidays: single day, multi-day (inclusive), and an event clamped to the week's Monday.
+        let d = |n| NaiveDate::from_ymd_opt(2026, 12, n).unwrap();
+        let hol: Vec<(NaiveDate, &str)> = w.holidays.iter().map(|h| (h.date, h.title.as_str())).collect();
+        assert_eq!(
+            hol,
+            [(d(14), "Winter Break"), (d(16), "Founders' Day"), (d(18), "Tech Fest"), (d(19), "Tech Fest")]
+        );
+        assert!(w.is_holiday(d(16)) && !w.is_holiday(d(17)));
+        assert_eq!(w.holiday_days(), 4);
+
+        // Slots: distinct start times, sorted.
+        let starts: Vec<Option<NaiveTime>> = w.slots().iter().map(|s| s.start).collect();
+        assert_eq!(starts, [t(9, 0), t(10, 0), t(11, 0), t(14, 0)]);
+        assert_eq!(w.slots()[0].end, t(9, 50));
+        let thu = d(17);
+        let cell = w.cell(thu, &w.slots()[0]);
+        assert_eq!(cell.len(), 1);
+        assert_eq!(cell[0].location, "Lab 2");
+        assert!(w.cell(d(16), &w.slots()[0]).is_empty());
+
+        // Live class: Thu 9:20 → Data Structures; the cancelled 10:00 never is.
+        let at = |h, m| thu.and_hms_opt(h, m, 0).unwrap();
+        assert!(w.classes[3].is_live(at(9, 20)));
+        assert!(!w.classes[3].is_live(at(9, 50)));
+        assert!(!w.classes[4].is_live(at(10, 20)));
+        assert!(!w.classes[0].is_live(at(9, 20)), "Monday's class isn't live on Thursday");
+
+        // Mon–Sat by default; Sunday only when selected or busy.
+        assert_eq!(w.visible_days(thu).len(), 6);
+        assert_eq!(w.visible_days(d(20)).len(), 7);
+        let mut busy = w.clone();
+        busy.holidays.push(DayHoliday { date: d(20), title: "Sunday Event".into() });
+        assert_eq!(busy.visible_days(thu).len(), 7);
+    }
+
+    #[test]
+    fn week_parsing_tolerates_empty_null_and_errors() {
+        for out in [
+            json!({"data": []}),
+            json!({"data": null}),
+            json!({}),
+            json!({"data": [null, null, null]}),
+            json!({"data": [[], [], []]}),
+            json!({"data": [[]]}),
+            json!({"data": {"unexpected": true}}),
+        ] {
+            let w = WeekTimetable::from_output(&out, mon()).unwrap();
+            assert!(w.is_empty() && w.slots().is_empty(), "{out}");
+        }
+        // Holidays only; reversed / missing end → single day; untitled → "Holiday".
+        let w = WeekTimetable::from_output(
+            &json!({"data": [null, [], [{"start": "2026-12-15", "end": "2026-12-01"}, {"start": "2026-12-25", "end": ""}]]}),
+            mon(),
+        )
+        .unwrap();
+        assert_eq!(w.holidays, [DayHoliday { date: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(), title: "Holiday".into() }]);
+        let err = WeekTimetable::from_output(&json!({"errors": [{"message": "Session expired"}]}), mon());
+        assert_eq!(err.unwrap_err(), "Weekly timetable failed: Session expired");
     }
 
     #[test]
