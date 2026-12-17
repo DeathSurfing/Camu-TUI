@@ -12,6 +12,13 @@ Rust terminal UI to apply and parent-approve MyCamu (`student.camu.in`) gate pas
 ## Install & Run
 
 ```bash
+cargo install camu-tui
+camu
+```
+
+Or install from source:
+
+```bash
 cargo install --path .
 camu
 ```
