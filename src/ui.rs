@@ -8,13 +8,24 @@ use crate::app::{
     App, DefaultsField, EditTarget, Fetch, LogKind, LoginField, PlanAction, RunField, Screen, Tone, View,
     count_plan, pass_date_label,
 };
+use crate::config::MAX_RANGE_DAYS;
 use crate::cron;
-use chrono::{Datelike, NaiveDate, Weekday};
+use chrono::{Datelike, NaiveDate, Timelike, Weekday};
 use ratatui::Frame;
-use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Cell, Clear, LineGauge, Padding, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Cell, Clear, LineGauge, Padding, Paragraph, Row, Table, TableState, Wrap,
+};
+use ratatui_toaster::{ToastBuilder, ToastConstraint, ToastEngineBuilder, ToastPosition, ToastType};
+use tui_checkbox::Checkbox;
+use tui_input::Input;
+use tui_piechart::{PieChart, PieSlice};
+use tui_popup::{KnownSizeWrapper, Popup};
+use tui_scrollview::{ScrollView, ScrollViewState, ScrollbarVisibility};
+use tui_slider::Slider;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -68,17 +79,6 @@ pub fn truncate(s: &str, max: usize) -> String {
     out
 }
 
-/// Keeps the tail of a long input visible (for text fields).
-fn tail(s: &str, max: usize) -> String {
-    let n = s.chars().count();
-    if n <= max {
-        return s.to_string();
-    }
-    let mut out = String::from("…");
-    out.extend(s.chars().skip(n - max.saturating_sub(1)));
-    out
-}
-
 fn pill(text: &str, bg: Color) -> Span<'static> {
     Span::styled(format!(" {text} "), Style::default().fg(Color::Black).bg(bg).add_modifier(Modifier::BOLD))
 }
@@ -108,6 +108,140 @@ fn centered(width: u16, height: u16, area: Rect) -> Rect {
         width: w,
         height: h,
     }
+}
+
+// ───────────────────────────── shared widgets ─────────────────────────────
+
+/// Renders `spans` on one line and returns what is left of `area` to their right (after `gap`).
+fn spans_then(frame: &mut Frame, area: Rect, spans: Vec<Span<'static>>, gap: u16) -> Rect {
+    let line = Line::from(spans);
+    let used = (line.width() as u16).saturating_add(gap).min(area.width);
+    frame.render_widget(Paragraph::new(line), area);
+    Rect {
+        x: area.x + used,
+        width: area.width - used,
+        ..area
+    }
+}
+
+/// A one-line `tui-input` field, scrolled to keep the cursor in view; when focused the terminal
+/// cursor sits on it. `masked` draws one `•` per character, so secrets never reach the buffer.
+fn draw_input(frame: &mut Frame, input: &Input, area: Rect, masked: bool, focused: bool) {
+    if area.is_empty() {
+        return;
+    }
+    if !focused && input.value().is_empty() {
+        frame.render_widget(Paragraph::new(Span::styled("—", muted())), area);
+        return;
+    }
+    let room = area.width as usize - 1; // keep a cell for the cursor at the end
+    let (text, cursor, scroll) = if masked {
+        let cursor = input.cursor();
+        ("•".repeat(input.value().chars().count()), cursor, cursor.saturating_sub(room))
+    } else {
+        (input.value().to_string(), input.visual_cursor(), input.visual_scroll(room))
+    };
+    let style = if focused { Style::default().bg(Color::Indexed(236)) } else { Style::default() };
+    frame.render_widget(Paragraph::new(text).style(style).scroll((0, scroll as u16)), area);
+    if focused {
+        frame.set_cursor_position(Position::new(area.x + (cursor - scroll) as u16, area.y));
+    }
+}
+
+/// `[✓] On` / `[ ] Off` styled checkbox.
+fn checkbox(label: Line<'static>, checked: bool, focused: bool) -> Checkbox<'static> {
+    let mark = match (checked, focused) {
+        (true, _) => Style::default().fg(OK).add_modifier(Modifier::BOLD),
+        (false, true) => accent(),
+        (false, false) => muted(),
+    };
+    Checkbox::new(label, checked)
+        .checked_symbol("[✓]")
+        .unchecked_symbol("[ ]")
+        .checkbox_style(mark)
+        .focus_style(Style::default())
+        .focused(focused)
+}
+
+/// A thin `━━━●────` track (no label) for minutes-of-day or range days.
+fn track(value: f64, max: f64) -> Slider<'static> {
+    Slider::new(value.clamp(0.0, max), 0.0, max)
+        .filled_symbol("━")
+        .empty_symbol("─")
+        .handle_symbol("●")
+        .filled_color(ACCENT)
+        .empty_color(Color::Indexed(238))
+        .handle_color(ACCENT)
+}
+
+/// A centred `tui-popup` modal: rounded border, `title`, the body padded one cell left/right
+/// and at least `min_width` wide.
+fn draw_modal(frame: &mut Frame, area: Rect, title: Line<'static>, border: Style, lines: Vec<Line<'static>>, min_width: usize) {
+    let width = lines.iter().map(Line::width).max().unwrap_or(0).max(title.width()).max(min_width) + 2;
+    let width = width.min(area.width.saturating_sub(2) as usize);
+    let height = lines.len().min(area.height.saturating_sub(2) as usize);
+    let body = Paragraph::new(lines).block(Block::new().padding(Padding::horizontal(1)));
+    let popup = Popup::new(KnownSizeWrapper { inner: body, width, height })
+        .title(title)
+        .border_set(border::ROUNDED)
+        .border_style(border);
+    frame.render_widget(popup, area);
+}
+
+/// A scroll view whose content is `height` rows tall; the scrollbar (and its column) only
+/// appears when the content overflows `area`. Returns the view and its content width.
+fn scroll_view(area: Rect, height: usize) -> (ScrollView, u16) {
+    let overflow = height > area.height as usize;
+    let width = area.width.saturating_sub(overflow as u16);
+    let view = ScrollView::new(Size::new(width, height.max(1) as u16))
+        .horizontal_scrollbar_visibility(ScrollbarVisibility::Never);
+    (view, width)
+}
+
+/// Long logs: newest line pinned to the bottom, scrollbar when there is more above.
+fn draw_log_tail(frame: &mut Frame, area: Rect, entries: Vec<(Span<'static>, String, Style)>) {
+    let (mut view, width) = scroll_view(area, entries.len());
+    let lines: Vec<Line> = entries
+        .into_iter()
+        .map(|(icon, text, style)| {
+            let room = (width as usize).saturating_sub(icon.width());
+            Line::from(vec![icon, Span::styled(truncate(&text, room), style)])
+        })
+        .collect();
+    let content = view.area();
+    view.render_widget(Paragraph::new(lines), content);
+    let mut state = ScrollViewState::default();
+    state.scroll_to_bottom();
+    frame.render_stateful_widget(view, area, &mut state);
+}
+
+fn toast_type(t: Tone) -> ToastType {
+    match t {
+        Tone::Info => ToastType::Info,
+        Tone::Success => ToastType::Success,
+        Tone::Warn => ToastType::Warning,
+        Tone::Error => ToastType::Error,
+    }
+}
+
+/// The current toast, bottom-right of `area` (it dismisses itself after a few seconds).
+fn draw_toast(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(t) = &app.toast else {
+        return;
+    };
+    let text = truncate(&t.text, area.width.saturating_sub(8) as usize);
+    let width = Line::from(text.as_str()).width() as u16 + 4; // text + side bars + padding
+    let mut engine = ToastEngineBuilder::<()>::new(area).build();
+    engine.show_toast(
+        ToastBuilder::new(text.into())
+            .toast_type(toast_type(t.tone))
+            .position(ToastPosition::BottomRight)
+            .constraint(ToastConstraint::Manual {
+                width: Constraint::Length(width),
+                height: Constraint::Length(1),
+            }),
+    );
+    frame.render_widget(&engine, area);
 }
 
 // ───────────────────────────── entry ─────────────────────────────
@@ -154,6 +288,10 @@ fn draw_main(frame: &mut Frame, app: &App, area: Rect) {
         View::Attendance => draw_attendance(frame, app, inner),
         View::Defaults => draw_defaults(frame, app, inner),
     }
+    if let Some(rec) = &app.confirm_cancel {
+        draw_cancel_confirm(frame, rec, body);
+    }
+    draw_toast(frame, app, inner);
     draw_footer(frame, app, footer);
 }
 
@@ -331,41 +469,60 @@ fn summary_lines(app: &App, compact: bool) -> Vec<Line<'static>> {
     }
 }
 
-fn date_row(app: &App, label: &str, field: RunField, value: &str, target: EditTarget) -> Line<'static> {
+fn draw_date_row(frame: &mut Frame, app: &App, area: Rect, label: &str, field: RunField, target: EditTarget) {
     let focused = app.run_field == field;
-    let editing = app.editing.as_ref().filter(|e| e.target == target);
+    let value = if field == RunField::Start { &app.start_date } else { &app.end_date };
     let label_style = if focused { accent().add_modifier(Modifier::BOLD) } else { muted() };
     let mut spans = vec![
         Span::styled(if focused { "▸ " } else { "  " }, accent()),
         Span::styled(format!("{label:<7}"), label_style),
     ];
-    if let Some(e) = editing {
-        spans.push(Span::styled(
-            format!(" {}▏", e.buffer),
-            Style::default().add_modifier(Modifier::UNDERLINED),
-        ));
-        spans.push(Span::styled("   YYYY-MM-DD", muted()));
-        return Line::from(spans);
+    if let Some(e) = app.editing.as_ref().filter(|e| e.target == target) {
+        spans.push(Span::raw(" "));
+        let rest = spans_then(frame, area, spans, 0);
+        let field_area = Rect { width: rest.width.min(16), ..rest };
+        draw_input(frame, &e.input, field_area, false, true);
+        let hint = Rect {
+            x: field_area.right(),
+            width: rest.width - field_area.width,
+            ..rest
+        };
+        frame.render_widget(Paragraph::new(Span::styled("  17 Dec 2026", muted())), hint);
+        return;
     }
     let arrows = if focused { accent() } else { muted() };
     spans.push(Span::styled("‹ ", arrows));
-    spans.push(Span::styled(
-        value.to_string(),
-        if focused { strong() } else { Style::default() },
-    ));
-    spans.push(Span::styled(" ›", arrows));
     if let Ok(d) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
-        spans.push(Span::styled(format!("  {}", d.format("%a")), soft()));
-        if field == RunField::End
+        let long_fmt = d.format("%a, %-d %B %Y").to_string();
+        let short_fmt = d.format("%a, %-d %b %Y").to_string();
+        let suffix = if field == RunField::End
             && let Ok(s) = NaiveDate::parse_from_str(&app.start_date, "%Y-%m-%d")
         {
             let days = (d - s).num_days() + 1;
-            spans.push(Span::styled(format!("  ·  {days} day{}", if days == 1 { "" } else { "s" }), muted()));
+            format!("  ·  {days} day{}", if days == 1 { "" } else { "s" })
+        } else {
+            String::new()
+        };
+        // Prefix is "▸ Start  ‹ " + " ›" = 13 chars; use full month name when it fits cleanly.
+        let display = if 13 + long_fmt.chars().count() + suffix.chars().count() <= area.width as usize {
+            long_fmt
+        } else {
+            short_fmt
+        };
+        spans.push(Span::styled(display, if focused { strong() } else { Style::default() }));
+        spans.push(Span::styled(" ›", arrows));
+        if !suffix.is_empty() {
+            spans.push(Span::styled(suffix, muted()));
         }
     } else {
+        spans.push(Span::styled(
+            value.to_string(),
+            if focused { strong() } else { Style::default() },
+        ));
+        spans.push(Span::styled(" ›", arrows));
         spans.push(Span::styled("  invalid", Style::default().fg(ERR)));
     }
-    Line::from(spans)
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn run_button(app: &App) -> Line<'static> {
@@ -445,14 +602,8 @@ fn draw_run_controls(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
     );
     frame.render_widget(card, r[1]);
 
-    frame.render_widget(
-        Paragraph::new(date_row(app, "Start", RunField::Start, &app.start_date, EditTarget::StartDate)),
-        r[3],
-    );
-    frame.render_widget(
-        Paragraph::new(date_row(app, "End", RunField::End, &app.end_date, EditTarget::EndDate)),
-        r[4],
-    );
+    draw_date_row(frame, app, r[3], "Start", RunField::Start, EditTarget::StartDate);
+    draw_date_row(frame, app, r[4], "End", RunField::End, EditTarget::EndDate);
     frame.render_widget(Paragraph::new(run_button(app)), r[6]);
 }
 
@@ -573,13 +724,9 @@ fn draw_progress(frame: &mut Frame, app: &App, area: Rect) {
             .unfilled_style(muted()),
         r[2],
     );
-    let log_area = r[4];
-    let cap = log_area.height as usize;
-    let skip = app.run_log.len().saturating_sub(cap);
-    let lines: Vec<Line> = app
+    let entries = app
         .run_log
         .iter()
-        .skip(skip)
         .map(|e| {
             let (icon, color) = match e.kind {
                 LogKind::Info => ("·", SOFT),
@@ -587,16 +734,11 @@ fn draw_progress(frame: &mut Frame, app: &App, area: Rect) {
                 LogKind::Skipped => ("↷", MUTED),
                 LogKind::Error => ("✗", ERR),
             };
-            Line::from(vec![
-                Span::styled(format!("{icon} "), Style::default().fg(color)),
-                Span::styled(
-                    truncate(&e.text, log_area.width.saturating_sub(2) as usize),
-                    if e.kind == LogKind::Error { Style::default().fg(ERR) } else { Style::default() },
-                ),
-            ])
+            let style = if e.kind == LogKind::Error { Style::default().fg(ERR) } else { Style::default() };
+            (Span::styled(format!("{icon} "), Style::default().fg(color)), e.text.clone(), style)
         })
         .collect();
-    frame.render_widget(Paragraph::new(lines), log_area);
+    draw_log_tail(frame, r[4], entries);
 }
 
 // ───────────────────────────── passes view ─────────────────────────────
@@ -732,68 +874,44 @@ fn draw_passes(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+/// `Cancel the pass for Sat 19 Dec?` — the confirmation modal over the Passes view.
+fn draw_cancel_confirm(frame: &mut Frame, rec: &crate::api::GatepassRecord, area: Rect) {
+    let detail = format!("{}  ·  {}", time_span(rec), truncate(&rec.rson, 28));
+    let lines = vec![
+        Line::from(Span::styled(format!("Cancel the pass for {}?", pass_date_label(rec)), strong())),
+        Line::from(Span::styled(detail, muted())),
+        Line::default(),
+        Line::from(vec![
+            Span::styled("y", Style::default().fg(ERR).add_modifier(Modifier::BOLD)),
+            Span::styled(" cancel pass     ", muted()),
+            Span::styled("any key", soft().add_modifier(Modifier::BOLD)),
+            Span::styled(" keep it", muted()),
+        ]),
+    ];
+    draw_modal(frame, area, Line::from(Span::styled(" cancel pass ", soft())), Style::default().fg(WARN), lines, 0);
+}
+
 // ───────────────────────────── defaults view ─────────────────────────────
 
-fn on_off(on: bool) -> Span<'static> {
-    if on {
-        Span::styled("● On", Style::default().fg(OK))
-    } else {
-        Span::styled("○ Off", muted())
-    }
-}
-
-/// `◂  1:00 AM  ▸` when focused (with a hint sized to `room`), plain text otherwise.
-fn time_value(app: &App, f: DefaultsField, selected: bool, room: usize) -> Vec<Span<'static>> {
-    let cfg = &app.config;
-    let raw = if f == DefaultsField::FromTime { &cfg.from_time } else { &cfg.to_time };
-    let Ok(t) = parse_flexible_time(raw) else {
-        return vec![Span::styled(format!("{raw}  invalid"), Style::default().fg(ERR))];
-    };
-    let clock = t.format("%-I:%M").to_string();
-    let half = t.format("%p").to_string();
-    if !selected {
-        let mut v = vec![Span::raw(format!("{clock} {half}"))];
-        if f == DefaultsField::ToTime
-            && let Ok(from) = parse_flexible_time(&cfg.from_time)
-        {
-            let mins = (t - from).num_minutes();
-            if mins > 0 {
-                v.push(Span::styled(format!("  ·  {} window", fmt_minutes(mins)), muted()));
-            } else if cfg.apply_mode == crate::config::ApplyMode::PerDay {
-                v.push(Span::styled("  ·  before From time", Style::default().fg(WARN)));
-            }
-        }
-        return v;
-    }
+/// The selected From/To time: `◂  1:00 AM ▸`, followed by a time-of-day track.
+fn draw_time_stepper(frame: &mut Frame, area: Rect, t: chrono::NaiveTime) {
     let chip = Style::default().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD);
-    let mut v = vec![
+    let spans = vec![
         Span::styled("◂ ", accent()),
-        Span::styled(format!(" {clock:>5} "), chip),
-        Span::styled(format!("{half} "), chip.fg(ACCENT)),
+        Span::styled(format!(" {:>5} ", t.format("%-I:%M")), chip),
+        Span::styled(format!("{} ", t.format("%p")), chip.fg(ACCENT)),
         Span::styled(" ▸", accent()),
     ];
-    let used: usize = v.iter().map(|s| s.width()).sum();
-    let hint = [
-        "←→ 30m  ·  [ ] 15m  ·  h/H 1h  ·  space AM/PM",
-        "←→ 30m · [ ] 15m · space AM/PM",
-        "←→ 30m · space AM/PM",
-    ]
-    .into_iter()
-    .find(|h| h.chars().count() + 3 + used <= room);
-    if let Some(h) = hint {
-        v.push(Span::styled(format!("   {h}"), muted()));
+    let rest = spans_then(frame, area, spans, 3);
+    if rest.width >= 8 {
+        let mins = f64::from(t.hour() * 60 + t.minute());
+        frame.render_widget(track(mins, 1439.0), Rect { width: rest.width.min(24), ..rest });
     }
-    v
 }
 
-fn defaults_value(app: &App, f: DefaultsField, selected: bool, room: usize) -> Vec<Span<'static>> {
+/// Text-only values (cyclers, notes); checkboxes, the time stepper and editors are drawn in `draw_defaults_row`.
+fn defaults_value(app: &App, f: DefaultsField, selected: bool) -> Vec<Span<'static>> {
     let cfg = &app.config;
-    if let Some(e) = app.editing.as_ref().filter(|e| e.target == EditTarget::Setting(f)) {
-        return vec![Span::styled(
-            format!("{}▏", tail(&e.buffer, 28)),
-            Style::default().add_modifier(Modifier::UNDERLINED),
-        )];
-    }
     let cycler = |text: String| -> Vec<Span<'static>> {
         if selected {
             vec![
@@ -814,30 +932,31 @@ fn defaults_value(app: &App, f: DefaultsField, selected: bool, room: usize) -> V
             v
         }
         DefaultsField::RangeDays => {
-            let (_, end) = cfg.default_dates(app.today);
-            let mut v = cycler(format!("{} day{}", cfg.default_range_days, if cfg.default_range_days == 1 { "" } else { "s" }));
-            v.push(Span::styled(format!("  today → {}", end.format("%a %d %b")), muted()));
+            let n = cfg.default_range_days;
+            cycler(format!("{n} day{}", if n == 1 { "" } else { "s" }))
+        }
+        DefaultsField::FromTime | DefaultsField::ToTime => {
+            let raw = if f == DefaultsField::FromTime { &cfg.from_time } else { &cfg.to_time };
+            let Ok(t) = parse_flexible_time(raw) else {
+                return vec![Span::styled(format!("{raw}  invalid"), Style::default().fg(ERR))];
+            };
+            let mut v = vec![Span::raw(t.format("%-I:%M %p").to_string())];
+            if f == DefaultsField::ToTime
+                && let Ok(from) = parse_flexible_time(&cfg.from_time)
+            {
+                let mins = (t - from).num_minutes();
+                if mins > 0 {
+                    v.push(Span::styled(format!("  ·  {} window", fmt_minutes(mins)), muted()));
+                } else if cfg.apply_mode == crate::config::ApplyMode::PerDay {
+                    v.push(Span::styled("  ·  before From time", Style::default().fg(WARN)));
+                }
+            }
             v
         }
-        DefaultsField::FromTime | DefaultsField::ToTime => time_value(app, f, selected, room),
         DefaultsField::Reason => vec![Span::raw(format!("“{}”", truncate(&cfg.reason, 28)))],
         DefaultsField::DayFilter => cycler(cfg.day_filter.label().to_string()),
         DefaultsField::Mode => cycler(cfg.apply_mode.label().to_string()),
-        DefaultsField::AutoApprove => {
-            let mut v = vec![on_off(cfg.auto_approve)];
-            if cfg.auto_approve && !app.is_parent() {
-                v.push(Span::styled("  needs parent login", muted()));
-            }
-            v
-        }
-        DefaultsField::SkipExisting => vec![on_off(cfg.skip_existing)],
-        DefaultsField::Cron => {
-            if app.cron_status.enabled {
-                vec![pill("ON", OK)]
-            } else {
-                vec![pill("OFF", MUTED)]
-            }
-        }
+        DefaultsField::AutoApprove | DefaultsField::SkipExisting | DefaultsField::Cron => Vec::new(),
         DefaultsField::DryRun => vec![Span::styled("preview the next weekly run", muted())],
         DefaultsField::CronLog => {
             let shown = app.show_cron_output && !app.cron_output_is_dry_run;
@@ -846,15 +965,55 @@ fn defaults_value(app: &App, f: DefaultsField, selected: bool, room: usize) -> V
     }
 }
 
-fn defaults_row(app: &App, f: DefaultsField, width: u16) -> Line<'static> {
+fn draw_defaults_row(frame: &mut Frame, app: &App, f: DefaultsField, area: Rect) {
+    let cfg = &app.config;
     let selected = app.defaults_field == f;
     let label_style = if selected { accent().add_modifier(Modifier::BOLD) } else { soft() };
-    let mut spans = vec![
+    let label = vec![
         Span::styled(if selected { "▸ " } else { "  " }, accent()),
         Span::styled(format!("{:<17}", f.label()), label_style),
     ];
-    spans.extend(defaults_value(app, f, selected, (width as usize).saturating_sub(19)));
-    Line::from(spans)
+    let value = spans_then(frame, area, label, 0);
+    if let Some(e) = app.editing.as_ref().filter(|e| e.target == EditTarget::Setting(f)) {
+        draw_input(frame, &e.input, Rect { width: value.width.min(30), ..value }, false, true);
+        return;
+    }
+    let (checked, note) = match f {
+        DefaultsField::AutoApprove => {
+            (cfg.auto_approve, if cfg.auto_approve && !app.is_parent() { "  needs parent login" } else { "" })
+        }
+        DefaultsField::SkipExisting => (cfg.skip_existing, ""),
+        DefaultsField::Cron => (app.cron_status.enabled, ""),
+        DefaultsField::FromTime | DefaultsField::ToTime if selected => {
+            let raw = if f == DefaultsField::FromTime { &cfg.from_time } else { &cfg.to_time };
+            match parse_flexible_time(raw) {
+                Ok(t) => draw_time_stepper(frame, value, t),
+                Err(_) => frame.render_widget(Paragraph::new(Line::from(defaults_value(app, f, selected))), value),
+            }
+            return;
+        }
+        _ => {
+            let rest = spans_then(frame, value, defaults_value(app, f, selected), 2);
+            if f == DefaultsField::RangeDays {
+                let (_, end) = cfg.default_dates(app.today);
+                let note = Span::styled(format!("→ {}", end.format("%a %d %b")), muted());
+                let rest = if selected && rest.width >= 24 {
+                    let w = rest.width.min(40) - 14;
+                    frame.render_widget(track(cfg.default_range_days as f64, MAX_RANGE_DAYS as f64), Rect { width: w, ..rest });
+                    Rect { x: rest.x + w + 2, width: rest.width - w - 2, ..rest }
+                } else {
+                    rest
+                };
+                frame.render_widget(Paragraph::new(note), rest);
+            }
+            return;
+        }
+    };
+    let label = Line::from(vec![
+        Span::styled(if checked { "On" } else { "Off" }, if checked { Style::default() } else { muted() }),
+        Span::styled(note, muted()),
+    ]);
+    frame.render_widget(checkbox(label, checked, selected), value);
 }
 
 fn draw_cron_output(frame: &mut Frame, app: &App, out: Rect) {
@@ -874,27 +1033,26 @@ fn draw_cron_output(frame: &mut Frame, app: &App, out: Rect) {
         height: out.height.saturating_sub(2),
         ..out
     };
-    let cap = inner.height as usize;
-    let lines: Vec<Line> = if src.is_empty() {
-        vec![Line::from(Span::styled("Nothing logged yet.", muted()))]
-    } else {
-        src.iter()
-            .skip(src.len().saturating_sub(cap))
-            .map(|l| {
-                let color = if l.contains("FAIL") || l.contains("ERROR") || l.contains("WARN") {
-                    ERR
-                } else if l.contains("SKIP") {
-                    MUTED
-                } else if l.contains(" OK ") || l.contains("APPR") || l.contains("WOULD") {
-                    OK
-                } else {
-                    SOFT
-                };
-                Line::from(Span::styled(truncate(l.trim(), inner.width as usize), Style::default().fg(color)))
-            })
-            .collect()
-    };
-    frame.render_widget(Paragraph::new(lines), inner);
+    if src.is_empty() {
+        frame.render_widget(Paragraph::new(Span::styled("Nothing logged yet.", muted())), inner);
+        return;
+    }
+    let entries = src
+        .iter()
+        .map(|l| {
+            let color = if l.contains("FAIL") || l.contains("ERROR") || l.contains("WARN") {
+                ERR
+            } else if l.contains("SKIP") {
+                MUTED
+            } else if l.contains(" OK ") || l.contains("APPR") || l.contains("WOULD") {
+                OK
+            } else {
+                SOFT
+            };
+            (Span::raw(""), l.trim().to_string(), Style::default().fg(color))
+        })
+        .collect();
+    draw_log_tail(frame, inner, entries);
 }
 
 fn draw_defaults(frame: &mut Frame, app: &App, area: Rect) {
@@ -925,27 +1083,17 @@ fn draw_defaults(frame: &mut Frame, app: &App, area: Rect) {
     if show_out && below.height < 4 && in_cron {
         draw_cron_output(frame, app, left);
     } else {
-        let saved = if app.saved_recently() {
-            Line::from(Span::styled("✓ Saved", Style::default().fg(OK).add_modifier(Modifier::BOLD)))
-        } else {
-            Line::from(Span::styled("changes save automatically", muted()))
-        };
-        heading(frame, left, "Defaults", saved);
-        let lines: Vec<Line> = DefaultsField::SETTINGS.iter().map(|&f| defaults_row(app, f, left.width)).collect();
-        frame.render_widget(
-            Paragraph::new(lines),
-            Rect {
-                y: left.y + 2,
-                height: left.height.saturating_sub(2),
-                ..left
-            },
-        );
+        heading(frame, left, "Defaults", Line::from(Span::styled("changes save automatically", muted())));
+        let r = rows(body_below(left, 2), &[1; DefaultsField::SETTINGS.len()]);
+        for (&f, &area) in DefaultsField::SETTINGS.iter().zip(&r) {
+            draw_defaults_row(frame, app, f, area);
+        }
     }
 
     // Weekly auto-run
     let r = rows(right, &[1, 1, 1, 1, 1, 1, 1]);
     heading(frame, r[0], "Weekly auto-run", Line::from(Span::styled("Thu 2:00 PM IST", muted())));
-    frame.render_widget(Paragraph::new(defaults_row(app, DefaultsField::Cron, right.width)), r[2]);
+    draw_defaults_row(frame, app, DefaultsField::Cron, r[2]);
     let (thu, from, to) = cron::next_run_window();
     frame.render_widget(
         Paragraph::new(Line::from(vec![
@@ -959,8 +1107,8 @@ fn draw_defaults(frame: &mut Frame, app: &App, area: Rect) {
         ])),
         r[3],
     );
-    frame.render_widget(Paragraph::new(defaults_row(app, DefaultsField::DryRun, right.width)), r[4]);
-    frame.render_widget(Paragraph::new(defaults_row(app, DefaultsField::CronLog, right.width)), r[5]);
+    draw_defaults_row(frame, app, DefaultsField::DryRun, r[4]);
+    draw_defaults_row(frame, app, DefaultsField::CronLog, r[5]);
     let creds_note = if app.cron_status.has_saved_creds {
         "Uses the defaults above · sign-in saved"
     } else {
@@ -1026,29 +1174,6 @@ fn body_below(area: Rect, offset: u16) -> Rect {
         height: area.height.saturating_sub(offset),
         ..area
     }
-}
-
-/// `↑ 2 earlier · ↓ 3 more` in the bottom line of `area`.
-fn scroll_hint(frame: &mut Frame, area: Rect, above: usize, below: usize) {
-    if area.height == 0 || (above == 0 && below == 0) {
-        return;
-    }
-    let mut parts = Vec::new();
-    if above > 0 {
-        parts.push(format!("↑ {above} earlier"));
-    }
-    if below > 0 {
-        parts.push(format!("↓ {below} more"));
-    }
-    let r = Rect {
-        y: area.y + area.height - 1,
-        height: 1,
-        ..area
-    };
-    frame.render_widget(
-        Paragraph::new(Span::styled(parts.join("  ·  "), muted())).alignment(Alignment::Right),
-        r,
-    );
 }
 
 // ───────────────────────────── timetable view ─────────────────────────────
@@ -1120,7 +1245,7 @@ fn period_badges(p: &Period, hl: Option<Highlight>) -> Line<'static> {
     Line::from(spans)
 }
 
-fn draw_period(frame: &mut Frame, p: &Period, hl: Option<Highlight>, past: bool, area: Rect, time_w: usize) {
+fn draw_period(view: &mut ScrollView, p: &Period, hl: Option<Highlight>, past: bool, area: Rect, time_w: usize) {
     let cancelled = p.is_cancelled();
     let badges = period_badges(p, hl);
     let badge_w = badges.width();
@@ -1147,11 +1272,9 @@ fn draw_period(frame: &mut Frame, p: &Period, hl: Option<Highlight>, past: bool,
         Span::styled(truncate(&details, text_w), if cancelled { muted() } else { soft() }),
     ]);
     let r1 = Rect { height: 1, ..area };
-    frame.render_widget(Paragraph::new(line1), r1);
-    frame.render_widget(Paragraph::new(badges).alignment(Alignment::Right), r1);
-    if area.height > 1 {
-        frame.render_widget(Paragraph::new(line2), Rect { y: area.y + 1, height: 1, ..area });
-    }
+    view.render_widget(Paragraph::new(line1), r1);
+    view.render_widget(Paragraph::new(badges).alignment(Alignment::Right), r1);
+    view.render_widget(Paragraph::new(line2), Rect { y: area.y + 1, height: 1, ..area });
 }
 
 fn holiday_line(day: &DayTimetable) -> Line<'static> {
@@ -1208,11 +1331,13 @@ fn draw_day(frame: &mut Frame, app: &App, day: &DayTimetable, area: Rect) {
         return;
     }
 
+    // Two lines per class, a blank line between them when everything fits that way;
+    // longer days scroll (by whole classes) in a scroll view with a scrollbar.
     let n = day.periods.len();
     let h = area.height as usize;
-    let spaced = n * 3 - 1 <= h;
-    let per = if spaced { 3 } else { 2 };
-    let cap = if spaced || n * 2 <= h { n } else { (h.saturating_sub(1) / 2).max(1) };
+    let per = if n * 3 - 1 <= h { 3 } else { 2 };
+    let content_h = n * per - (per - 2);
+    let cap = if content_h <= h { n } else { (h / per).max(1) };
     app.tt_capacity.set(cap);
     let scroll = app.tt_scroll.min(n.saturating_sub(cap));
     let time_w = day
@@ -1225,22 +1350,15 @@ fn draw_day(frame: &mut Frame, app: &App, day: &DayTimetable, area: Rect) {
     let highlight = app.tt_highlight();
     let now = app.now();
     let is_today = app.tt_date == now.date();
-    let bottom = area.y + area.height;
-    for (slot, (i, p)) in day.periods.iter().enumerate().skip(scroll).take(cap).enumerate() {
-        let y = area.y + (slot * per) as u16;
-        if y >= bottom {
-            break;
-        }
+    let (mut view, width) = scroll_view(area, content_h);
+    for (i, p) in day.periods.iter().enumerate() {
         let hl = highlight.filter(|h| matches!(h, Highlight::Now(j) | Highlight::Next(j) if *j == i));
         let past = is_today && p.end_time().is_some_and(|e| e <= now.time());
-        let r = Rect {
-            y,
-            height: 2.min(bottom - y),
-            ..area
-        };
-        draw_period(frame, p, hl, past, r, time_w);
+        let r = Rect::new(0, (i * per) as u16, width, 2);
+        draw_period(&mut view, p, hl, past, r, time_w);
     }
-    scroll_hint(frame, area, scroll, n.saturating_sub(scroll + cap));
+    let mut state = ScrollViewState::with_offset(Position::new(0, (scroll * per) as u16));
+    frame.render_stateful_widget(view, area, &mut state);
 }
 
 fn draw_timetable(frame: &mut Frame, app: &App, area: Rect) {
@@ -1321,6 +1439,18 @@ fn margin_sentence(m: Margin, min: f64) -> String {
     }
 }
 
+/// Present vs. missed as a small braille donut, coloured against the target.
+fn donut(present: u32, total: u32, color: Color) -> PieChart<'static> {
+    PieChart::new(vec![
+        PieSlice::new("present", f64::from(present), color),
+        PieSlice::new("missed", f64::from(total.saturating_sub(present)), Color::Indexed(238)),
+    ])
+    .show_legend(false)
+    .show_percentages(false)
+    .high_resolution(true)
+    .hole(0.5)
+}
+
 fn stat_block(frame: &mut Frame, area: Rect, title: &str, value: Line<'static>, third: Line<'static>) {
     let r = rows(area, &[1, 1, 1]);
     frame.render_widget(Paragraph::new(Line::from(section(title))), r[0]);
@@ -1337,13 +1467,27 @@ fn pct_stat(pct: f64, present: u32, total: u32, min: f64, width: u16) -> (Line<'
     (value, Line::from(meter(pct, (width as usize).clamp(6, 24), color)))
 }
 
-fn draw_attendance_strip(frame: &mut Frame, a: &AttendanceSummary, area: Rect) {
+/// Overall · This month · Target. With `donuts` (wide terminals) each percentage gets a donut
+/// chart beside it and the meter line becomes a `missed` count.
+fn draw_attendance_strip(frame: &mut Frame, a: &AttendanceSummary, area: Rect, donuts: bool) {
     let min = a.min_pct();
     let cols = Layout::horizontal([Constraint::Ratio(1, 3); 3]).spacing(3).split(area);
-    let (v, m) = pct_stat(a.overall(), a.overall_present, a.overall_total, min, cols[0].width);
-    stat_block(frame, cols[0], "Overall", v, m);
-    let (v, m) = pct_stat(a.month(), a.month_present, a.month_total, min, cols[1].width);
-    stat_block(frame, cols[1], "This month", v, m);
+    let stats = [
+        ("Overall", a.overall(), a.overall_present, a.overall_total),
+        ("This month", a.month(), a.month_present, a.month_total),
+    ];
+    for (col, (title, pct, present, total)) in cols.iter().zip(stats) {
+        let (v, m) = pct_stat(pct, present, total, min, col.width);
+        if !donuts || total == 0 {
+            stat_block(frame, *col, title, v, m);
+            continue;
+        }
+        let [chart, _, text] =
+            Layout::horizontal([Constraint::Length(10), Constraint::Length(2), Constraint::Min(0)]).areas(*col);
+        frame.render_widget(donut(present, total, attendance_color(pct, min)), chart);
+        let missed = Line::from(Span::styled(format!("{} missed", total - present), muted()));
+        stat_block(frame, Rect { y: text.y + 1, ..text }, title, v, missed);
+    }
     let below = a.below_target();
     let status = if a.subjects.is_empty() {
         Line::default()
@@ -1355,9 +1499,10 @@ fn draw_attendance_strip(frame: &mut Frame, a: &AttendanceSummary, area: Rect) {
     } else {
         Line::from(Span::styled("✓ all on track", Style::default().fg(OK)))
     };
+    let target = if donuts { Rect { y: cols[2].y + 1, ..cols[2] } } else { cols[2] };
     stat_block(
         frame,
-        cols[2],
+        target,
         "Target",
         Line::from(vec![Span::styled(format!("{min:.0}%"), strong()), Span::styled("  minimum", muted())]),
         status,
@@ -1507,9 +1652,8 @@ fn draw_attendance_log(frame: &mut Frame, app: &App, area: Rect) {
         empty_state(frame, body, vec![Line::from(msg)]);
         return;
     }
-    let rows_h = body.height.saturating_sub(1) as usize;
-    let overflow = visible.len() > rows_h;
-    let cap = if overflow { rows_h.saturating_sub(1) } else { rows_h }.max(1);
+    let rows_area = body_below(body, 1);
+    let cap = visible.len().min(rows_area.height as usize).max(1);
     app.att_log_capacity.set(cap);
     let scroll = log.scroll.min(visible.len().saturating_sub(cap));
     let show_leave = body.width >= 60;
@@ -1522,8 +1666,6 @@ fn draw_attendance_log(frame: &mut Frame, app: &App, area: Rect) {
     };
     let rows_vec: Vec<Row> = visible
         .iter()
-        .skip(scroll)
-        .take(cap)
         .map(|e| {
             let date = e.date().map(|d| d.format("%a %d %b %Y").to_string()).unwrap_or_else(|| e.for_date.clone());
             let status = if e.present {
@@ -1546,8 +1688,12 @@ fn draw_attendance_log(frame: &mut Frame, app: &App, area: Rect) {
     if show_leave {
         widths.push(Constraint::Min(6));
     }
-    frame.render_widget(Table::new(rows_vec, widths).header(header).column_spacing(3), body);
-    scroll_hint(frame, body, scroll, visible.len().saturating_sub(scroll + cap));
+    frame.render_widget(Table::new(Vec::<Row>::new(), widths.clone()).header(header).column_spacing(3), body);
+    let (mut view, _) = scroll_view(rows_area, visible.len());
+    let content = view.area();
+    view.render_widget(Table::new(rows_vec, widths).column_spacing(3), content);
+    let mut state = ScrollViewState::with_offset(Position::new(0, scroll as u16));
+    frame.render_stateful_widget(view, rows_area, &mut state);
 }
 
 fn draw_attendance(frame: &mut Frame, app: &App, area: Rect) {
@@ -1557,8 +1703,11 @@ fn draw_attendance(frame: &mut Frame, app: &App, area: Rect) {
         draw_fetch_state(frame, app, body_below(area, 2), &state, "attendance");
         return;
     };
-    draw_attendance_strip(frame, a, Rect { height: 3.min(area.height), ..area });
-    let rest = body_below(area, 5);
+    // Donuts need room: ≥100 columns and enough rows to keep the subject list comfortable.
+    let donuts = area.width >= 100 && area.height >= 24;
+    let strip_h = if donuts { 5 } else { 3 };
+    draw_attendance_strip(frame, a, Rect { height: strip_h.min(area.height), ..area }, donuts);
+    let rest = body_below(area, strip_h + 2);
     if app.att_log.is_some() {
         draw_attendance_log(frame, app, rest);
     } else {
@@ -1568,22 +1717,28 @@ fn draw_attendance(frame: &mut Frame, app: &App, area: Rect) {
 
 // ───────────────────────────── login ─────────────────────────────
 
-fn login_row(app: &App, field: LoginField, label: &str, value: String, width: usize) -> Line<'static> {
+/// `▸ Email     you@example.com` — the label, then a `tui-input` field (masked for secrets).
+fn draw_login_field(frame: &mut Frame, app: &App, area: Rect, field: LoginField, label: &str, input: &Input) {
     let focused = app.login_field == field;
     let label_style = if focused { accent().add_modifier(Modifier::BOLD) } else { muted() };
-    let shown = tail(&value, width.saturating_sub(14));
-    let value_span = if focused {
-        Span::styled(format!("{shown}▏"), Style::default().add_modifier(Modifier::UNDERLINED))
-    } else if value.is_empty() {
-        Span::styled("—", muted())
-    } else {
-        Span::raw(shown)
-    };
-    Line::from(vec![
-        Span::styled(if focused { "▸ " } else { "  " }, accent()),
-        Span::styled(format!("{label:<10}"), label_style),
-        value_span,
-    ])
+    let mut value = spans_then(
+        frame,
+        area,
+        vec![
+            Span::styled(if focused { "▸ " } else { "  " }, accent()),
+            Span::styled(format!("{label:<10}"), label_style),
+        ],
+        0,
+    );
+    let masked = matches!(field, LoginField::Password | LoginField::Cookie);
+    if field == LoginField::Cookie && !input.value().is_empty() {
+        let note = format!(" ({} chars)", input.value().chars().count());
+        let w = (note.chars().count() as u16).min(value.width);
+        value.width -= w;
+        let note_area = Rect { x: value.right(), width: w, ..value };
+        frame.render_widget(Paragraph::new(Span::styled(note, muted())), note_area);
+    }
+    draw_input(frame, input, value, masked, focused && !app.busy);
 }
 
 fn draw_login(frame: &mut Frame, app: &App, area: Rect) {
@@ -1602,48 +1757,31 @@ fn draw_login(frame: &mut Frame, app: &App, area: Rect) {
         .padding(Padding::new(2, 2, 1, 0));
     let inner = block.inner(card);
     frame.render_widget(block, card);
-    let w = inner.width as usize;
 
-    let mut lines: Vec<Line> = Vec::new();
-    lines.push(Line::from(Span::styled(
-        if app.cookie_mode {
-            "Paste the connect.sid cookie from a signed-in browser tab."
-        } else {
-            "Use your MyCamu parent account."
-        },
-        soft(),
-    )));
-    lines.push(Line::default());
-    lines.push(login_row(app, LoginField::BaseUrl, "Portal", app.base_url.clone(), w));
-    if app.cookie_mode {
-        let masked = if app.cookie.is_empty() {
-            String::new()
-        } else {
-            let n = app.cookie.chars().count();
-            format!("{} ({n} chars)", "•".repeat(n.min(16)))
-        };
-        lines.push(login_row(app, LoginField::Cookie, "Cookie", masked, w));
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            "  Reuses student details from your last sign-in.",
-            muted(),
-        )));
+    let intro = if app.cookie_mode {
+        "Paste the connect.sid cookie from a signed-in browser tab."
     } else {
-        lines.push(login_row(app, LoginField::Email, "Email", app.email.clone(), w));
-        lines.push(login_row(app, LoginField::Password, "Password", "•".repeat(app.password.chars().count()), w));
-        lines.push(Line::default());
+        "Use your MyCamu parent account."
+    };
+    // intro, gap, portal, 2 rows (email+password | cookie+gap), gap, remember | note, gap, submit, gap, hint
+    let r = rows(inner, &[1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+    frame.render_widget(Paragraph::new(Span::styled(intro, soft())), r[0]);
+    draw_login_field(frame, app, r[2], LoginField::BaseUrl, "Portal", &app.base_url);
+    if app.cookie_mode {
+        draw_login_field(frame, app, r[3], LoginField::Cookie, "Cookie", &app.cookie);
+        let note = Span::styled("  Reuses student details from your last sign-in.", muted());
+        frame.render_widget(Paragraph::new(note), r[5]);
+    } else {
+        draw_login_field(frame, app, r[3], LoginField::Email, "Email", &app.email);
+        draw_login_field(frame, app, r[4], LoginField::Password, "Password", &app.password);
         let focused = app.login_field == LoginField::Remember;
-        lines.push(Line::from(vec![
-            Span::styled(if focused { "▸ " } else { "  " }, accent()),
-            Span::styled(
-                if app.remember_creds { "[x] " } else { "[ ] " },
-                if focused { accent().add_modifier(Modifier::BOLD) } else { soft() },
-            ),
+        let rest = spans_then(frame, r[6], vec![Span::styled(if focused { "▸ " } else { "  " }, accent())], 0);
+        let label = Line::from(vec![
             Span::styled("Remember on this device", if focused { strong() } else { soft() }),
             Span::styled("  (for weekly auto-run)", muted()),
-        ]));
+        ]);
+        frame.render_widget(checkbox(label, app.remember_creds, focused), rest);
     }
-    lines.push(Line::default());
 
     let submit_focused = app.login_field == LoginField::Submit;
     let label = if app.busy {
@@ -1658,28 +1796,29 @@ fn draw_login(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         accent().add_modifier(Modifier::BOLD)
     };
-    lines.push(Line::from(vec![
-        Span::styled(if submit_focused { "▸ " } else { "  " }, accent()),
-        Span::styled(label, style),
-        Span::styled("  ↵", muted()),
-    ]));
-    lines.push(Line::default());
+    let submit_row = if app.cookie_mode { r[7] } else { r[8] };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(if submit_focused { "▸ " } else { "  " }, accent()),
+            Span::styled(label, style),
+            Span::styled("  ↵", muted()),
+        ])),
+        submit_row,
+    );
 
-    if let Some(err) = &app.login_error {
-        lines.push(Line::from(Span::styled(truncate(err, w * 2), Style::default().fg(ERR))));
+    let hint = if let Some(err) = &app.login_error {
+        Line::from(Span::styled(truncate(err, inner.width as usize * 2), Style::default().fg(ERR)))
     } else if app.cookie_mode {
-        lines.push(Line::from(vec![
-            Span::styled("ctrl+k", soft().bold()),
-            Span::styled(" back to password sign-in", muted()),
-        ]));
+        Line::from(vec![Span::styled("ctrl+k", soft().bold()), Span::styled(" back to password sign-in", muted())])
     } else {
-        lines.push(Line::from(vec![
+        Line::from(vec![
             Span::styled("Rate-limited? ", muted()),
             Span::styled("ctrl+k", soft().bold()),
             Span::styled(" uses a session cookie instead", muted()),
-        ]));
-    }
-    frame.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }), inner);
+        ])
+    };
+    let hint_area = body_below(inner, submit_row.y + 2 - inner.y);
+    frame.render_widget(Paragraph::new(hint).wrap(Wrap { trim: false }), hint_area);
 
     // Footer under the card
     let foot = Rect {
@@ -1777,20 +1916,9 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
             ]));
         }
     }
-    let h = (lines.len() as u16 + 3).min(area.height);
-    let card = centered(60.min(area.width), h, area);
-    frame.render_widget(Clear, card);
-    frame.render_widget(
-        Paragraph::new(lines).block(
-            Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(muted())
-                .title(Span::styled(" keys ", soft()))
-                .title_bottom(Line::from(Span::styled(" any key closes ", muted())).alignment(Alignment::Right))
-                .padding(Padding::new(1, 1, 0, 0)),
-        ),
-        card,
-    );
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled("any key closes", muted())).alignment(Alignment::Right));
+    draw_modal(frame, area, Line::from(Span::styled(" keys ", soft())), muted(), lines, 56);
 }
 
 #[cfg(test)]
@@ -1818,9 +1946,16 @@ mod tests {
     }
 
     fn render(app: &App, w: u16, h: u16) -> String {
+        render_with_cursor(app, w, h).0
+    }
+
+    /// The screen plus where the frame put the terminal cursor (`None` = hidden).
+    fn render_with_cursor(app: &App, w: u16, h: u16) -> (String, Option<(u16, u16)>) {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| draw(f, app)).unwrap();
-        text(term.backend().buffer())
+        let backend = term.backend();
+        let p = backend.cursor_position();
+        (text(backend.buffer()), backend.cursor_visible().then_some((p.x, p.y)))
     }
 
     fn populated() -> App {
@@ -1877,7 +2012,11 @@ mod tests {
             assert!(s.contains("1 Run") && s.contains("5 Def"), "numbered tabs\n{s}");
             assert!(s.contains("CRON OFF"));
             assert!(s.contains("Week End Gate Pass"));
-            assert!(s.contains("2026-12-17") && s.contains("2026-12-24"));
+            assert!(
+                (s.contains("Thu, 17 Dec 2026") || s.contains("Thu, 17 December 2026"))
+                    && (s.contains("Thu, 24 Dec 2026") || s.contains("Thu, 24 December 2026")),
+                "{s}"
+            );
             assert!(s.contains("▶ Run"));
             assert!(s.contains("PLAN"));
             assert!(s.contains("APPROVE"), "pending Sat 19 Dec is approved\n{s}");
@@ -1961,17 +2100,50 @@ mod tests {
     }
 
     #[test]
-    fn defaults_editing_shows_cursor() {
+    fn defaults_editing_places_a_real_cursor() {
         let mut app = populated();
         app.view = View::Defaults;
         app.defaults_field = DefaultsField::Reason;
         app.editing = Some(crate::app::Editing {
             target: EditTarget::Setting(DefaultsField::Reason),
-            buffer: "late dinner".into(),
+            input: Input::new("late dinner".into()),
         });
-        let s = render(&app, 80, 24);
-        assert!(s.contains("late dinner▏"));
-        assert!(s.lines().last().unwrap().contains("save"));
+        for (w, h) in SIZES {
+            let (s, cursor) = render_with_cursor(&app, w, h);
+            let (x, y) = cursor.expect("editing shows the terminal cursor");
+            let row: Vec<char> = s.lines().nth(y as usize).unwrap().chars().collect();
+            let before: String = row[..x as usize].iter().collect();
+            assert!(before.ends_with("late dinner"), "cursor sits after the text: {before:?}");
+            assert!(footer(&s).contains("save"));
+        }
+        // ← moves the cursor inside the text; typing inserts there.
+        let edit = app.editing.as_mut().unwrap();
+        for _ in 0..7 {
+            edit.input.handle(tui_input::InputRequest::GoToPrevChar);
+        }
+        let (_, before) = render_with_cursor(&app, 80, 24);
+        let (_, after) = {
+            let edit = app.editing.as_mut().unwrap();
+            edit.input.handle(tui_input::InputRequest::InsertChar('X'));
+            render_with_cursor(&app, 80, 24)
+        };
+        assert_eq!(after.unwrap().0, before.unwrap().0 + 1);
+        assert!(render(&app, 80, 24).contains("lateX dinner"));
+        // Not editing → no cursor.
+        app.editing = None;
+        assert_eq!(render_with_cursor(&app, 80, 24).1, None);
+    }
+
+    #[test]
+    fn run_date_editing_uses_an_input_field() {
+        let mut app = populated();
+        app.run_field = RunField::Start;
+        app.editing = Some(crate::app::Editing { target: EditTarget::StartDate, input: Input::new("30 Dec 202".into()) });
+        for (w, h) in SIZES {
+            let (s, cursor) = render_with_cursor(&app, w, h);
+            assert!(s.contains("30 Dec 202") && s.contains("17 Dec 2026"), "{s}");
+            assert!(cursor.is_some());
+        }
     }
 
     #[test]
@@ -2090,12 +2262,20 @@ mod tests {
         app.tt_cache.insert(thu(), day);
         app.now_override = thu().and_hms_opt(6, 0, 0);
         let s = render(&app, 80, 24);
-        assert!(s.contains("Subject 0") && s.contains("↓") && s.contains("more"), "{s}");
+        assert!(s.contains("Subject 0") && !s.contains("Subject 11"), "{s}");
+        assert!(s.contains("▲") && s.contains("▼") && s.contains("█"), "scrollbar\n{s}");
         let cap = app.tt_capacity.get();
         assert!((1..12).contains(&cap), "capacity {cap}");
+        // 120x36 fits all twelve (compact, no scrollbar).
+        let s = render(&app, 120, 36);
+        assert!(s.contains("Subject 0") && s.contains("Subject 11") && !s.contains("▼"), "{s}");
+        assert_eq!(app.tt_capacity.get(), 12);
         app.tt_scroll = 50;
         let s = render(&app, 80, 24);
-        assert!(s.contains("Subject 11") && s.contains("earlier"), "scroll is clamped\n{s}");
+        assert!(s.contains("Subject 11") && !s.contains("Subject 0 "), "scroll is clamped\n{s}");
+        // A short day fits: no scrollbar.
+        app.tt_cache.insert(thu(), DayTimetable::from_output(&sample_timetable_output()).unwrap());
+        assert!(!render(&app, 120, 36).contains("▼"));
     }
 
     #[test]
@@ -2188,12 +2368,140 @@ mod tests {
         for (w, h) in SIZES {
             let s = render(&app, w, h);
             assert!(s.contains("session cookie") && s.contains("Cookie") && s.contains("Import & connect"));
-            assert!(!s.contains("secretvalue"), "cookie must be masked");
-            assert!(s.contains("(15 chars)"));
+            assert!(!s.contains("secret") && !s.contains("%3A"), "cookie must be masked\n{s}");
+            assert!(s.contains("•••••••••••••••") && s.contains("(15 chars)"), "{s}");
         }
+    }
+
+    /// Secrets never reach the screen buffer: not focused, focused, mid-edit, scrolled, or pasted.
+    #[test]
+    fn password_and_cookie_are_always_masked() {
+        let (mut app, _) = test_app();
+        app.email = "parent@example.com".into();
         app.password = "hunter2".into();
-        app.cookie_mode = false;
-        assert!(!render(&app, 80, 24).contains("hunter2"));
+        let leaks = |s: &str| ["hunter", "unter2", "secret", "S3cr3t"].iter().any(|x| s.contains(x));
+        for field in [LoginField::Email, LoginField::Password, LoginField::Submit] {
+            app.login_field = field;
+            for (w, h) in SIZES {
+                let (s, _) = render_with_cursor(&app, w, h);
+                assert!(!leaks(&s), "{field:?} {w}x{h}\n{s}");
+                assert!(s.contains("•••••••") && s.contains("parent@example.com"), "{s}");
+            }
+        }
+        // Cursor moved into the middle of the password: still masked, cursor on the mask.
+        app.login_field = LoginField::Password;
+        app.password.handle(tui_input::InputRequest::GoToPrevChar);
+        app.password.handle(tui_input::InputRequest::GoToPrevChar);
+        let (s, cursor) = render_with_cursor(&app, 80, 24);
+        assert!(!leaks(&s));
+        let (x, y) = cursor.unwrap();
+        let row: Vec<char> = s.lines().nth(y as usize).unwrap().chars().collect();
+        assert_eq!(row[..x as usize].iter().rev().take(5).collect::<String>(), "•••••", "cursor after 5 of 7 dots");
+        // A long pasted password scrolls horizontally but stays masked.
+        app.password = "S3cr3t-".repeat(20).as_str().into();
+        let s = render(&app, 80, 24);
+        assert!(!leaks(&s) && s.contains("••••••••••••••••••••"), "{s}");
+        // Cookie mode with a long cookie.
+        app.cookie_mode = true;
+        app.login_field = LoginField::Cookie;
+        app.cookie = format!("connect.sid=s%3A{}", "secret".repeat(30)).as_str().into();
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            assert!(!leaks(&s) && !s.contains("connect.sid=") && s.contains("(196 chars)"), "{s}");
+        }
+    }
+
+    #[test]
+    fn checkboxes_render_for_toggles() {
+        let (mut app, _) = test_app();
+        app.remember_creds = true;
+        assert!(render(&app, 80, 24).contains("[✓] Remember on this device"));
+        app.remember_creds = false;
+        assert!(render(&app, 80, 24).contains("[ ] Remember on this device"));
+
+        let mut app = populated();
+        app.view = View::Defaults;
+        app.config.skip_existing = false;
+        app.cron_status.enabled = true;
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            let row = |label: &str| s.lines().find(|l| l.contains(label)).unwrap_or("").to_string();
+            assert!(row("Auto-approve").contains("[✓] On"), "{s}");
+            assert!(row("Skip duplicates").contains("[ ] Off"), "{s}");
+            assert!(row("Cron job").contains("[✓] On"), "{s}");
+        }
+    }
+
+    #[test]
+    fn sliders_track_time_of_day_and_range() {
+        let mut app = populated();
+        app.view = View::Defaults;
+        app.defaults_field = DefaultsField::FromTime;
+        app.config.from_time = "12:00 PM".into();
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            let row = s.lines().find(|l| l.contains("From time")).unwrap();
+            assert!(row.contains("12:00") && row.contains("PM") && row.contains("●"), "{row}");
+            let (filled, empty) = (row.matches('━').count(), row.matches('─').count());
+            assert!(filled > 0 && filled.abs_diff(empty) <= 2, "noon sits mid-track: {row}");
+        }
+        app.defaults_field = DefaultsField::RangeDays;
+        let s = render(&app, 120, 36);
+        let row = s.lines().find(|l| l.contains("Default range")).unwrap();
+        assert!(row.contains("‹ 7 days ›") && row.contains("●") && row.contains("→ Thu 24 Dec"), "{row}");
+        // Unselected rows stay plain text.
+        app.defaults_field = DefaultsField::PassType;
+        let s = render(&app, 120, 36);
+        assert!(!s.lines().find(|l| l.contains("From time")).unwrap().contains('●'));
+    }
+
+    #[test]
+    fn cancel_confirmation_is_a_modal() {
+        let mut app = populated();
+        app.view = View::Passes;
+        app.pass_idx = 1;
+        app.confirm_cancel = Some(app.passes[1].clone());
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            assert!(s.contains("cancel pass") && s.contains("Cancel the pass for Fri 18 Dec?"), "{s}");
+            assert!(s.contains("y cancel pass") && s.contains("any key keep it"));
+            assert!(s.contains("╭") && s.contains("╯"));
+            assert!(footer(&s).contains("cancel pass"), "{}", footer(&s));
+        }
+    }
+
+    #[test]
+    fn toasts_show_bottom_right_and_respect_tone() {
+        let mut app = populated();
+        app.toast(Tone::Success, "Saved reason");
+        for v in View::ALL {
+            app.view = v;
+            for (w, h) in SIZES {
+                let s = render(&app, w, h);
+                let lines: Vec<&str> = s.lines().collect();
+                let row = lines.iter().rposition(|l| l.contains("Saved reason")).expect("toast visible");
+                assert_eq!(row, h as usize - 3, "sits just above the footer at {w}x{h}\n{s}");
+                assert!(lines[row].trim_end().ends_with('▐'), "right-aligned: {:?}", lines[row]);
+            }
+        }
+        app.toast = None;
+        assert!(!render(&app, 80, 24).contains("Saved reason"));
+        // Not on the sign-in card.
+        let (mut login, _) = test_app();
+        login.toast(Tone::Error, "nope");
+        assert!(!render(&login, 80, 24).contains("nope"));
+    }
+
+    #[test]
+    fn attendance_donuts_only_when_wide() {
+        let app = with_attendance(populated());
+        let wide = render(&app, 120, 36);
+        let braille = |s: &str| s.chars().filter(|c| ('\u{2801}'..='\u{28FF}').contains(c)).count();
+        assert!(braille(&wide) > 10, "donuts drawn at 120 cols\n{wide}");
+        assert!(wide.contains("24 missed") && wide.contains("3 missed"), "{wide}");
+        let narrow = render(&app, 80, 24);
+        assert_eq!(braille(&narrow), 0, "no donuts at 80 cols\n{narrow}");
+        assert!(narrow.contains("84.2%") && narrow.contains("128/152") && narrow.contains("█"));
     }
 
     #[test]
@@ -2233,6 +2541,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn long_logs_pin_the_newest_line_with_a_scrollbar() {
+        let mut app = populated();
+        app.show_run_log = true;
+        app.run_log = (1..=40).map(|i| LogEntry { kind: LogKind::Success, text: format!("entry {i}") }).collect();
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            assert!(s.contains("entry 40") && !s.contains("entry 1 "), "{s}");
+            assert!(s.contains("▲") && s.contains("▼"), "scrollbar shows hidden history\n{s}");
+        }
+        app.view = View::Defaults;
+        app.show_cron_output = true;
+        app.defaults_field = DefaultsField::CronLog;
+        app.cron_status.log_tail = (1..=30).map(|i| format!("  OK   line {i}")).collect();
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            assert!(s.contains("line 30") && !s.contains("line 1 "), "{s}");
+        }
+        // The attendance log scrolls row by row under a fixed header.
+        let mut app = with_attendance(populated());
+        open_log(&mut app, LogFilter::All);
+        let id = app.att_log.as_ref().unwrap().subject.id.clone();
+        let many: Vec<AttendanceLogEntry> = (0..30).flat_map(|_| sample_log()).collect();
+        app.att_log_cache.insert(id, many);
+        app.att_log.as_mut().unwrap().scroll = 5;
+        let s = render(&app, 80, 24);
+        assert!(s.contains("DATE") && s.contains("▼"), "{s}");
+        assert_eq!(app.att_log_capacity.get(), 12, "13 body rows minus the header");
+    }
+
     /// `cargo test dump_screens -- --ignored --nocapture` prints every view for eyeballing.
     #[test]
     #[ignore]
@@ -2255,6 +2593,7 @@ mod tests {
             app.att_log = None;
             let (mut login, _) = test_app();
             login.email = "parent@example.com".into();
+            login.password = "hunter2".into();
             println!("── Login {w}x{h} ──\n{}", render(&login, w, h));
             login.cookie_mode = true;
             login.login_field = LoginField::Cookie;
@@ -2263,6 +2602,15 @@ mod tests {
         app.view = View::Run;
         app.show_help = true;
         println!("── Help ──\n{}", render(&app, 80, 24));
+        app.show_help = false;
+        app.view = View::Passes;
+        app.confirm_cancel = Some(app.passes[1].clone());
+        app.toast(Tone::Success, "Approved Sat 19 Dec.");
+        println!("── Cancel modal + toast ──\n{}", render(&app, 120, 36));
+        app.confirm_cancel = None;
+        app.view = View::Defaults;
+        app.defaults_field = DefaultsField::RangeDays;
+        println!("── Defaults/range 120x36 ──\n{}", render(&app, 120, 36));
     }
 
     #[test]
@@ -2270,6 +2618,5 @@ mod tests {
         assert_eq!(truncate("hello", 10), "hello");
         assert_eq!(truncate("hello world", 6), "hello…");
         assert_eq!(truncate("abc", 0), "");
-        assert_eq!(tail("abcdefgh", 4), "…fgh");
     }
 }

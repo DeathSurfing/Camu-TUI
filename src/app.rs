@@ -8,13 +8,15 @@ use crate::api::{
 use crate::config::{self, ApplyMode, Config, MAX_RANGE_DAYS};
 use crate::cron::{self, CronStatus};
 use chrono::{Duration, Local, NaiveDate, NaiveDateTime, NaiveTime};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Instant;
+use tui_input::backend::crossterm::EventHandler;
+use tui_input::{Input, InputRequest};
 
 const DATE_FMT: &str = "%Y-%m-%d";
 
@@ -205,10 +207,23 @@ pub enum EditTarget {
     Setting(DefaultsField),
 }
 
+/// An inline text edit (dates, reason, range) backed by a cursor-aware `tui-input` field.
 #[derive(Debug, Clone)]
 pub struct Editing {
     pub target: EditTarget,
-    pub buffer: String,
+    pub input: Input,
+}
+
+/// Feeds a key to a `tui-input` field: ←/→, Home/End, ⌫/Del, ctrl+u/w/a/e/k, typing.
+fn edit_input(input: &mut Input, key: KeyEvent) {
+    input.handle_event(&Event::Key(key));
+}
+
+/// Inserts pasted text at the cursor.
+fn insert_str(input: &mut Input, text: &str) {
+    for c in text.chars() {
+        input.handle(InputRequest::InsertChar(c));
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +238,17 @@ pub enum Tone {
 pub struct Status {
     pub text: String,
     pub tone: Tone,
+}
+
+/// How long a toast stays up before it dismisses itself.
+pub const TOAST_SECS: u64 = 3;
+
+/// A short, self-dismissing confirmation (save / approve / cancel / cron toggle).
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub tone: Tone,
+    pub text: String,
+    pub shown_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,12 +465,13 @@ pub struct App {
     pub spinner_tick: usize,
     pub show_help: bool,
     pub status: Status,
+    pub toast: Option<Toast>,
 
-    // Login
-    pub base_url: String,
-    pub email: String,
-    pub password: String,
-    pub cookie: String,
+    // Login (cursor-aware `tui-input` fields)
+    pub base_url: Input,
+    pub email: Input,
+    pub password: Input,
+    pub cookie: Input,
     pub cookie_mode: bool,
     pub remember_creds: bool,
     pub login_field: LoginField,
@@ -459,7 +486,6 @@ pub struct App {
     // Persistent defaults
     pub config: Config,
     pub config_dir: Option<PathBuf>,
-    pub saved_at: Option<Instant>,
 
     // Run view
     pub today: NaiveDate,
@@ -559,10 +585,11 @@ impl App {
                 text: "Sign in with your MyCamu parent account.".to_string(),
                 tone: Tone::Info,
             },
-            base_url: init.base_url,
-            email: init.email,
-            password: init.password,
-            cookie: String::new(),
+            toast: None,
+            base_url: Input::new(init.base_url),
+            email: Input::new(init.email),
+            password: Input::new(init.password),
+            cookie: Input::default(),
             cookie_mode: false,
             remember_creds: true,
             login_field,
@@ -573,7 +600,6 @@ impl App {
             passes: Vec::new(),
             config: init.config,
             config_dir: init.config_dir,
-            saved_at: None,
             today: init.today,
             start_date: start.format(DATE_FMT).to_string(),
             end_date: end.format(DATE_FMT).to_string(),
@@ -611,7 +637,7 @@ impl App {
         };
 
         if connect && !init.force_login {
-            if !app.email.trim().is_empty() && !app.password.is_empty() {
+            if app.has_password_creds() {
                 app.start_login();
             } else if init.has_cached_session {
                 app.start_session_restore();
@@ -668,8 +694,14 @@ impl App {
         (found.pass_cd.clone(), found.display_name().to_string())
     }
 
-    pub fn saved_recently(&self) -> bool {
-        self.saved_at.is_some_and(|t| t.elapsed().as_secs() < 4)
+    /// Email and password are both filled in.
+    fn has_password_creds(&self) -> bool {
+        !self.email.value().trim().is_empty() && !self.password.value().is_empty()
+    }
+
+    /// Shows a toast; it replaces any current one and dismisses itself after `TOAST_SECS`.
+    pub fn toast(&mut self, tone: Tone, text: impl Into<String>) {
+        self.toast = Some(Toast { tone, text: text.into(), shown_at: Instant::now() });
     }
 
     fn persist_config(&mut self, what: &str) {
@@ -681,7 +713,7 @@ impl App {
         };
         match config::save_to(&dir, &self.config) {
             Ok(_) => {
-                self.saved_at = Some(Instant::now());
+                self.toast(Tone::Success, format!("Saved {what}"));
                 match self.config.validate() {
                     Ok(()) => {
                         let suffix = if self.cron_status.enabled { " · weekly run uses it too" } else { "" };
@@ -756,6 +788,9 @@ impl App {
 
     pub fn on_tick(&mut self) {
         self.spinner_tick = self.spinner_tick.wrapping_add(1);
+        if self.toast.as_ref().is_some_and(|t| t.shown_at.elapsed().as_secs() >= TOAST_SECS) {
+            self.toast = None;
+        }
         while let Ok(ev) = self.rx.try_recv() {
             self.handle_worker_event(ev);
         }
@@ -779,10 +814,10 @@ impl App {
                 self.busy = false;
                 self.login_error = None;
                 if let Some(e) = email {
-                    self.email = e;
+                    self.email = Input::new(e);
                 }
-                if self.remember_creds && !self.email.trim().is_empty() && !self.password.is_empty() {
-                    let _ = cron::save_credentials(&self.base_url, &self.email, &self.password);
+                if self.remember_creds && self.has_password_creds() {
+                    let _ = cron::save_credentials(self.base_url.value(), self.email.value(), self.password.value());
                     self.cron_status.has_saved_creds = true;
                 }
                 let pending = passes.iter().filter(|r| r.needs_parent_approval()).count();
@@ -797,8 +832,8 @@ impl App {
                 self.pass_types = types;
                 self.set_passes(passes);
                 self.screen = Screen::Main;
-                self.cookie.clear();
-                let base = self.base_url.trim().trim_end_matches('/').to_string();
+                self.cookie.reset();
+                let base = self.base_url.value().trim().trim_end_matches('/').to_string();
                 if !base.is_empty() && base != self.config.base_url {
                     self.config.base_url = base;
                     self.persist_config("portal URL");
@@ -862,6 +897,7 @@ impl App {
                     self.set_passes(p);
                 }
                 let tone = if entry.kind == LogKind::Error { Tone::Error } else { Tone::Success };
+                self.toast(tone, entry.text.clone());
                 self.set_status(tone, entry.text);
             }
             WorkerEvent::CronUpdated { status, entry } => {
@@ -869,6 +905,7 @@ impl App {
                 self.cron_status = status;
                 self.cron_status.config = self.config.clone();
                 let tone = if entry.kind == LogKind::Error { Tone::Error } else { Tone::Success };
+                self.toast(tone, entry.text.clone());
                 self.set_status(tone, entry.text);
             }
             WorkerEvent::CronDryRunDone(res) => {
@@ -942,13 +979,13 @@ impl App {
     pub fn handle_paste(&mut self, text: &str) {
         let clean: String = text.chars().filter(|c| !c.is_control()).collect();
         if let Some(edit) = self.editing.as_mut() {
-            edit.buffer.push_str(&clean);
+            insert_str(&mut edit.input, &clean);
             return;
         }
         if self.screen == Screen::Login
-            && let Some(buf) = self.login_buffer()
+            && let Some(input) = self.login_input()
         {
-            buf.push_str(clean.trim());
+            insert_str(input, clean.trim());
         }
     }
 
@@ -970,7 +1007,7 @@ impl App {
 
     // ───────────────────────────── login ─────────────────────────────
 
-    fn login_buffer(&mut self) -> Option<&mut String> {
+    fn login_input(&mut self) -> Option<&mut Input> {
         match self.login_field {
             LoginField::BaseUrl => Some(&mut self.base_url),
             LoginField::Email => Some(&mut self.email),
@@ -995,20 +1032,10 @@ impl App {
             }
             return;
         }
-        if ctrl {
-            match key.code {
-                KeyCode::Char('u') => {
-                    if let Some(buf) = self.login_buffer() {
-                        buf.clear();
-                    }
-                }
-                KeyCode::Char('k') => {
-                    self.cookie_mode = !self.cookie_mode;
-                    self.login_error = None;
-                    self.login_field = if self.cookie_mode { LoginField::Cookie } else { LoginField::Email };
-                }
-                _ => {}
-            }
+        if ctrl && key.code == KeyCode::Char('k') {
+            self.cookie_mode = !self.cookie_mode;
+            self.login_error = None;
+            self.login_field = if self.cookie_mode { LoginField::Cookie } else { LoginField::Email };
             return;
         }
         match key.code {
@@ -1027,21 +1054,15 @@ impl App {
                 LoginField::Submit | LoginField::Password | LoginField::Cookie => self.submit_login(),
                 _ => self.move_login_field(1),
             },
-            KeyCode::Backspace => {
-                if let Some(buf) = self.login_buffer() {
-                    buf.pop();
-                }
-            }
             KeyCode::Char(' ') if self.login_field == LoginField::Remember => {
                 self.remember_creds = !self.remember_creds;
             }
             KeyCode::Char(' ') if self.login_field == LoginField::Submit => self.submit_login(),
-            KeyCode::Char(c) => {
-                if let Some(buf) = self.login_buffer() {
-                    buf.push(c);
+            _ => {
+                if let Some(input) = self.login_input() {
+                    edit_input(input, key);
                 }
             }
-            _ => {}
         }
     }
 
@@ -1408,18 +1429,21 @@ impl App {
             KeyCode::PageDown => self.step_date(7),
             KeyCode::Enter | KeyCode::Char('r') => self.start_batch_apply(),
             KeyCode::Char('e') | KeyCode::Backspace => {
-                let (target, value) = match self.run_field {
+                let (target, raw) = match self.run_field {
                     RunField::Start => (EditTarget::StartDate, self.start_date.clone()),
                     RunField::End | RunField::Run => {
                         self.run_field = RunField::End;
                         (EditTarget::EndDate, self.end_date.clone())
                     }
                 };
-                let mut buffer = value;
+                let value = parse_flexible_date(&raw)
+                    .map(|d| d.format("%-d %b %Y").to_string())
+                    .unwrap_or(raw);
+                let mut input = Input::new(value);
                 if key.code == KeyCode::Backspace {
-                    buffer.pop();
+                    input.handle(InputRequest::DeletePrevChar);
                 }
-                self.editing = Some(Editing { target, buffer });
+                self.editing = Some(Editing { target, input });
             }
             KeyCode::Char('d') => {
                 self.reset_dates();
@@ -1440,7 +1464,7 @@ impl App {
             f => f,
         };
         let (Ok(start), Ok(end)) = (parse_flexible_date(&self.start_date), parse_flexible_date(&self.end_date)) else {
-            self.set_status(Tone::Error, "Fix the date first (YYYY-MM-DD) or press d to reset.");
+            self.set_status(Tone::Error, "Fix the date first (e.g. 17 Dec 2026) or press d to reset.");
             return;
         };
         let (mut start, mut end) = (start, end);
@@ -1557,14 +1581,14 @@ impl App {
     fn activate_default(&mut self) {
         let f = self.defaults_field;
         if f.is_text() {
-            let buffer = match f {
+            let value = match f {
                 DefaultsField::RangeDays => self.config.default_range_days.to_string(),
                 DefaultsField::Reason => self.config.reason.clone(),
                 _ => String::new(),
             };
             self.editing = Some(Editing {
                 target: EditTarget::Setting(f),
-                buffer,
+                input: Input::new(value),
             });
             return;
         }
@@ -1641,7 +1665,6 @@ impl App {
     }
 
     fn handle_edit_key(&mut self, key: KeyEvent) {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let Some(edit) = self.editing.as_mut() else {
             return;
         };
@@ -1651,12 +1674,7 @@ impl App {
                 self.set_status(Tone::Info, "Edit cancelled.");
             }
             KeyCode::Enter | KeyCode::Tab => self.commit_edit(),
-            KeyCode::Backspace => {
-                edit.buffer.pop();
-            }
-            KeyCode::Char('u') if ctrl => edit.buffer.clear(),
-            KeyCode::Char(c) if !ctrl => edit.buffer.push(c),
-            _ => {}
+            _ => edit_input(&mut edit.input, key),
         }
     }
 
@@ -1664,7 +1682,7 @@ impl App {
         let Some(edit) = self.editing.clone() else {
             return;
         };
-        let value = edit.buffer.trim().to_string();
+        let value = edit.input.value().trim().to_string();
         let result: Result<(), String> = match edit.target {
             EditTarget::StartDate | EditTarget::EndDate => parse_flexible_date(&value).map(|d| {
                 let s = d.format(DATE_FMT).to_string();
@@ -1717,9 +1735,9 @@ impl App {
         if self.busy {
             return;
         }
-        let base_url = self.base_url.trim().to_string();
-        let email = self.email.trim().to_string();
-        let password = self.password.clone();
+        let base_url = self.base_url.value().trim().to_string();
+        let email = self.email.value().trim().to_string();
+        let password = self.password.value().to_string();
         if base_url.is_empty() || email.is_empty() || password.is_empty() {
             self.login_error = Some("Portal URL, email and password are all required.".to_string());
             return;
@@ -1750,7 +1768,7 @@ impl App {
         }
         self.busy = true;
         self.set_status(Tone::Info, "Restoring saved session…");
-        let base_url = self.base_url.trim().to_string();
+        let base_url = self.base_url.value().trim().to_string();
         let tx = self.tx.clone();
         thread::spawn(move || {
             let ev = match api::restore_saved_session(Some(&base_url)) {
@@ -1771,15 +1789,15 @@ impl App {
         if self.busy {
             return;
         }
-        if let Err(e) = api::parse_cookie_input(&self.cookie) {
+        if let Err(e) = api::parse_cookie_input(self.cookie.value()) {
             self.login_error = Some(e);
             return;
         }
         self.busy = true;
         self.login_error = None;
         self.set_status(Tone::Info, "Importing session cookie…");
-        let cookie = self.cookie.clone();
-        let base_url = self.base_url.trim().to_string();
+        let cookie = self.cookie.value().to_string();
+        let base_url = self.base_url.value().trim().to_string();
         let tx = self.tx.clone();
         thread::spawn(move || {
             let ev = match api::import_session_cookie(&cookie)
@@ -1947,7 +1965,7 @@ impl App {
             return;
         }
         let enabling = !self.cron_status.enabled;
-        let have_password = !self.email.trim().is_empty() && !self.password.is_empty();
+        let have_password = self.has_password_creds();
         if enabling && !have_password && !self.cron_status.has_saved_creds {
             self.set_status(
                 Tone::Warn,
@@ -1956,8 +1974,8 @@ impl App {
             return;
         }
         let cfg = self.config.clone();
-        let email = self.email.clone();
-        let password = self.password.clone();
+        let email = self.email.value().to_string();
+        let password = self.password.value().to_string();
         let tx = self.tx.clone();
         self.busy = true;
         self.set_status(
@@ -2379,7 +2397,8 @@ pub(crate) mod tests {
         app.defaults_field = DefaultsField::RangeDays;
         press(&mut app, KeyCode::Left);
         assert_eq!(app.end_date, "2026-12-23");
-        assert!(app.saved_recently());
+        let toast = app.toast.as_ref().expect("saving shows a toast");
+        assert_eq!((toast.tone, toast.text.as_str()), (Tone::Success, "Saved default range"));
 
         let (saved, src) = crate::config::load_from(&dir);
         assert_eq!(src, crate::config::ConfigSource::File);
@@ -2437,7 +2456,7 @@ pub(crate) mod tests {
         assert!(app.cookie_mode);
         assert_eq!(app.login_field, LoginField::Cookie);
         app.handle_paste("connect.sid=s%3Aabc\n");
-        assert_eq!(app.cookie, "connect.sid=s%3Aabc");
+        assert_eq!(app.cookie.value(), "connect.sid=s%3Aabc");
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.login_field, LoginField::Submit);
         press(&mut app, KeyCode::Tab);
@@ -2447,7 +2466,7 @@ pub(crate) mod tests {
         assert_eq!(app.login_field, LoginField::Email);
         // Empty cookie is rejected locally (no network).
         app.cookie_mode = true;
-        app.cookie.clear();
+        app.cookie.reset();
         app.start_cookie_login();
         assert!(!app.busy);
         assert!(app.login_error.is_some());
@@ -2712,6 +2731,85 @@ pub(crate) mod tests {
             email: None,
         });
         assert!(app.tt_cache.is_empty() && app.att.is_none());
+    }
+
+    #[test]
+    fn text_fields_are_cursor_aware() {
+        // Login: ←/→, Home/End, Delete, ctrl+w, and paste all act at the cursor.
+        let (mut app, _) = test_app();
+        assert_eq!(app.login_field, LoginField::Email);
+        type_str(&mut app, "parnt@example.com");
+        press(&mut app, KeyCode::Home);
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Right);
+        }
+        press(&mut app, KeyCode::Char('e'));
+        assert_eq!(app.email.value(), "parent@example.com");
+        press(&mut app, KeyCode::End);
+        press_mod(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(app.email.value(), "parent@", "ctrl+w deletes the previous word");
+        app.handle_paste("example.org");
+        assert_eq!(app.email.value(), "parent@example.org");
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(app.email.value(), "arent@example.org");
+        press_mod(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(app.email.value(), "");
+        // Space and q are just text in a field; ctrl+k still switches to cookie mode.
+        press(&mut app, KeyCode::Tab);
+        type_str(&mut app, "pw q");
+        assert_eq!(app.password.value(), "pw q");
+        assert!(!app.should_quit);
+
+        // Inline edits: fix a typo in the middle of the reason without retyping it.
+        signed_in(&mut app);
+        app.view = View::Defaults;
+        app.defaults_field = DefaultsField::Reason;
+        press(&mut app, KeyCode::Enter);
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Left);
+        }
+        press(&mut app, KeyCode::Backspace);
+        type_str(&mut app, "ti");
+        assert_eq!(app.editing.as_ref().unwrap().input.value(), "outiing");
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(app.editing.as_ref().unwrap().input.value(), "outing");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.config.reason, "outing");
+        assert_eq!(app.view, View::Defaults, "digits/letters never switch views while editing");
+    }
+
+    #[test]
+    fn toasts_confirm_actions_and_dismiss_themselves() {
+        let (mut app, _) = test_app();
+        signed_in(&mut app);
+        assert!(app.toast.is_none());
+        app.handle_worker_event(WorkerEvent::ActionDone {
+            entry: LogEntry::new(LogKind::Success, "Pass cancelled."),
+            refreshed_passes: None,
+        });
+        assert_eq!(app.toast.as_ref().map(|t| (t.tone, t.text.as_str())), Some((Tone::Success, "Pass cancelled.")));
+        app.handle_worker_event(WorkerEvent::CronUpdated {
+            status: offline_status(),
+            entry: LogEntry::new(LogKind::Error, "Cron update failed: boom"),
+        });
+        assert_eq!(app.toast.as_ref().unwrap().tone, Tone::Error, "a newer toast replaces the old one");
+        app.on_tick();
+        assert!(app.toast.is_some(), "still fresh");
+        app.toast.as_mut().unwrap().shown_at = Instant::now() - std::time::Duration::from_secs(TOAST_SECS);
+        app.on_tick();
+        assert!(app.toast.is_none(), "dismissed after {TOAST_SECS}s");
+        // Saves toast too; a failed edit does not.
+        app.view = View::Defaults;
+        app.defaults_field = DefaultsField::RangeDays;
+        press(&mut app, KeyCode::Enter);
+        press_mod(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        type_str(&mut app, "999");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.toast.is_none());
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.toast.as_ref().unwrap().text, "Saved default range");
     }
 
     #[test]

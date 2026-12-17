@@ -929,13 +929,32 @@ pub fn find_new_gatepass_id(
 }
 
 pub fn parse_flexible_date(input: &str) -> Result<NaiveDate, String> {
-    let s = input.trim();
-    for fmt in ["%Y-%m-%d", "%d-%b-%Y", "%d-%B-%Y", "%d-%m-%Y", "%d/%m/%Y"] {
+    let normalized = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    let s = normalized.as_str();
+    for fmt in [
+        "%Y-%m-%d",
+        "%d %b %Y",
+        "%d %B %Y",
+        "%a, %d %b %Y",
+        "%A, %d %B %Y",
+        "%a, %d %B %Y",
+        "%A, %d %b %Y",
+        "%a %d %b %Y",
+        "%A %d %B %Y",
+        "%b %d, %Y",
+        "%B %d, %Y",
+        "%b %d %Y",
+        "%B %d %Y",
+        "%d-%b-%Y",
+        "%d-%B-%Y",
+        "%d-%m-%Y",
+        "%d/%m/%Y",
+    ] {
         if let Ok(d) = NaiveDate::parse_from_str(s, fmt) {
             return Ok(d);
         }
     }
-    Err(format!("Invalid date '{s}' (use YYYY-MM-DD or DD-Mon-YYYY)"))
+    Err(format!("Invalid date '{s}' (e.g. 17 Dec 2026 or 2026-12-17)"))
 }
 
 pub fn parse_flexible_time(input: &str) -> Result<NaiveTime, String> {
@@ -1025,6 +1044,9 @@ mod tests {
     #[test]
     fn parses_dates_and_times_to_camu_iso() {
         let d = parse_flexible_date("19-Dec-2026").unwrap();
+        assert_eq!(parse_flexible_date("19 Dec 2026").unwrap(), d);
+        assert_eq!(parse_flexible_date("Sat, 19 December 2026").unwrap(), d);
+        assert_eq!(parse_flexible_date("December 19, 2026").unwrap(), d);
         let t1 = parse_flexible_time("1:00 AM").unwrap();
         let t2 = parse_flexible_time("11:00 PM").unwrap();
         assert_eq!(format_camu_iso(d, t1), "2026-12-19T01:00:00Z");
