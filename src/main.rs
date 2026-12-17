@@ -1,8 +1,10 @@
 mod academics;
 mod api;
 mod app;
+mod clipboard;
 mod config;
 mod cron;
+mod leave;
 mod ui;
 
 use app::App;
@@ -121,24 +123,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let base_url = std::env::var("CAMU_BASE_URL").unwrap_or(cfg.base_url);
         let email = std::env::var("CAMU_EMAIL").or_else(|_| std::env::var("CAMU_PARENT_EMAIL")).ok();
         let password = std::env::var("CAMU_PASSWORD").or_else(|_| std::env::var("CAMU_PARENT_PASSWORD")).ok();
-        let (ctx, types, passes, session) = match (email, password) {
+        let (ctx, types, book, session) = match (email, password) {
             (Some(e), Some(p)) if !e.trim().is_empty() && !p.is_empty() => {
-                let (_c, ctx, types, passes, reused) = api::login_or_restore(&base_url, &e, &p)?;
-                (ctx, types, passes, if reused { "cached" } else { "fresh" })
+                let (_c, ctx, types, book, reused) = api::login_or_restore(&base_url, &e, &p)?;
+                (ctx, types, book, if reused { "cached" } else { "fresh" })
             }
             _ => {
-                let (_c, ctx, types, passes, _email) = api::restore_saved_session(Some(&base_url))
+                let (_c, ctx, types, book, _email) = api::restore_saved_session(Some(&base_url))
                     .map_err(|e| format!("{e} Set CAMU_EMAIL/CAMU_PASSWORD or import a cookie with --set-cookie."))?;
-                (ctx, types, passes, "cookie")
+                (ctx, types, book, "cookie")
             }
         };
         println!(
-            "OK: {} (role={}, StuID={}, types={}, existing_passes={}, session={session})",
+            "OK: {} (role={}, StuID={}, types={}, existing_passes={}, leaves={}, session={session})",
             ctx.student_name,
             ctx.user_type,
             ctx.stu_id,
             types.len(),
-            passes.len(),
+            book.passes.len(),
+            book.leaves.len(),
         );
         return Ok(());
     }
@@ -193,14 +196,20 @@ fn install_panic_hook() {
     }));
 }
 
-const HELP: &str = "camu — apply & parent-approve MyCamu gate passes
+const HELP: &str = "camu — MyCamu gate passes, leave / OD, timetable and attendance
 
 USAGE
   camu                      open the TUI (uses saved defaults from ~/.config/camu-gatepass-tui/config.json)
   camu --login              open the TUI on the sign-in screen
 
-VIEWS (1–5, F1–F5 or tab)
-  1 Run · 2 Passes · 3 Timetable · 4 Attendance · 5 Defaults      press ? in any view for its keys
+VIEWS (1–6, F1–F6 or tab / shift+tab)
+  1 Run · 2 Passes · 3 Leave · 4 Timetable · 5 Attendance · 6 Defaults      press ? in any view for its keys
+
+LEAVE / OD
+  3 Leave → pick Type (OD · Medical Leave · Leave …) and Scope (Full day · Half day · Period-wise),
+  set the dates (←/→ ±1 day, shift ±7, e types one), type or paste (cmd/ctrl+v) a reason,
+  then ↵ on ▶ Apply or ctrl+s.  ↓ past Apply (or l) browses recent leaves; c cancels a submitted one.
+  Quick OD: 5 Attendance → ↵ on a subject → ↵ on an absent class.
 
 HEADLESS
   --approve-pending         approve every pending (SUB) gate pass

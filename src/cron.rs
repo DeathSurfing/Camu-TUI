@@ -266,7 +266,8 @@ pub fn run_weekly_batch(dry_run: bool) -> Result<Vec<String>, String> {
     let today = Local::now().date_naive();
     let dates = compute_weekly_dates(today, &cfg);
 
-    let (client, ctx, _types, existing, _reused) = login_or_restore(&base_url, &email, &password)?;
+    let (client, ctx, _types, book, _reused) = login_or_restore(&base_url, &email, &password)?;
+    let existing = book.passes;
     let active_dates: HashSet<String> = existing
         .iter()
         .filter(|r| r.is_active())
@@ -432,7 +433,8 @@ pub fn approve_all_pending_headless() -> Result<Vec<String>, String> {
         .or_else(|_| std::env::var("CAMU_PARENT_PASSWORD"))
         .map_err(|_| "Missing CAMU_PASSWORD. Sign in via `camu` first.".to_string())?;
 
-    let (client, ctx, _types, all_passes, _reused) = login_or_restore(&base_url, &email, &password)?;
+    let (client, ctx, _types, book, _reused) = login_or_restore(&base_url, &email, &password)?;
+    let all_passes = book.passes;
     if ctx.user_type != "parent" {
         return Err(format!("Parent login required to approve (got role={}).", ctx.user_type));
     }

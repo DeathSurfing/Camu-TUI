@@ -2,12 +2,14 @@
 
 use crate::academics::{
     AttendanceSummary, DayTimetable, Highlight, LogFilter, Margin, Period, fmt_clock, fmt_minutes, fmt_range,
+    parse_clock_range,
 };
 use crate::api::parse_flexible_time;
 use crate::app::{
-    App, DefaultsField, EditTarget, Fetch, LogKind, LoginField, PlanAction, RunField, Screen, Tone, View,
-    count_plan, pass_date_label,
+    App, DefaultsField, EditTarget, Fetch, LeaveField, LogKind, LoginField, OdFocus, PlanAction, RunField, Screen,
+    Tone, View, count_plan, date_words, pass_date_label,
 };
+use crate::leave::{LeaveRecord, LeaveScope, LeaveStatus};
 use crate::config::MAX_RANGE_DAYS;
 use crate::cron;
 use chrono::{Datelike, NaiveDate, Timelike, Weekday};
@@ -23,7 +25,7 @@ use ratatui_toaster::{ToastBuilder, ToastConstraint, ToastEngineBuilder, ToastPo
 use tui_checkbox::Checkbox;
 use tui_input::Input;
 use tui_piechart::{PieChart, PieSlice};
-use tui_popup::{KnownSizeWrapper, Popup};
+use tui_popup::{KnownSizeWrapper, Popup, PopupState};
 use tui_scrollview::{ScrollView, ScrollViewState, ScrollbarVisibility};
 use tui_slider::Slider;
 
@@ -284,12 +286,19 @@ fn draw_main(frame: &mut Frame, app: &App, area: Rect) {
     match app.view {
         View::Run => draw_run(frame, app, inner),
         View::Passes => draw_passes(frame, app, inner),
+        View::Leave => draw_leave(frame, app, inner),
         View::Timetable => draw_timetable(frame, app, inner),
         View::Attendance => draw_attendance(frame, app, inner),
         View::Defaults => draw_defaults(frame, app, inner),
     }
     if let Some(rec) = &app.confirm_cancel {
         draw_cancel_confirm(frame, rec, body);
+    }
+    if let Some(rec) = &app.confirm_leave_cancel {
+        draw_leave_cancel_confirm(frame, rec, body);
+    }
+    if app.od.is_some() {
+        draw_od_modal(frame, app, body);
     }
     draw_toast(frame, app, inner);
     draw_footer(frame, app, footer);
@@ -311,9 +320,14 @@ fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect) {
     let cron_pill = pill(cron_txt, cron_bg);
     let cron_w = cron_pill.width() as u16;
 
-    // Full tab labels when they fit next to the cron pill, short ones otherwise.
-    let full = tab_line(app, false);
-    let left_line = if full.width() as u16 + cron_w + 2 <= line_area.width { full } else { tab_line(app, true) };
+    // The roomiest tab line that fits next to the cron pill: full labels, short labels,
+    // short labels packed tighter, and finally without the `camu` brand.
+    let tiers = [(false, 2, true), (true, 2, true), (true, 1, true), (true, 1, false)];
+    let left_line = tiers
+        .iter()
+        .map(|&(short, gap, brand)| tab_line(app, short, gap, brand))
+        .find(|l| l.width() as u16 + cron_w + 2 <= line_area.width)
+        .unwrap_or_else(|| tab_line(app, true, 1, false));
     let left_w = left_line.width() as u16;
     let room = line_area.width.saturating_sub(left_w + cron_w + 4) as usize;
     let mut right = Vec::new();
@@ -334,12 +348,15 @@ fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(right)).alignment(Alignment::Right), line_area);
 }
 
-/// `camu   1 Run  2 Passes  3 Timetable  4 Attendance  5 Defaults`.
-fn tab_line(app: &App, short: bool) -> Line<'static> {
-    let mut spans = vec![Span::styled("camu", accent().add_modifier(Modifier::BOLD)), Span::raw("   ")];
+/// `camu   1 Run  2 Passes  3 Leave  4 Timetable  5 Attendance  6 Defaults`.
+fn tab_line(app: &App, short: bool, gap: usize, brand: bool) -> Line<'static> {
+    let mut spans = Vec::new();
+    if brand {
+        spans.extend([Span::styled("camu", accent().add_modifier(Modifier::BOLD)), Span::raw("   ")]);
+    }
     for (i, v) in View::ALL.iter().enumerate() {
         if i > 0 {
-            spans.push(Span::raw(if short { " " } else { "  " }));
+            spans.push(Span::raw(" ".repeat(gap)));
         }
         let active = *v == app.view;
         let mut title = if short { v.short_title() } else { v.title() }.to_string();
@@ -367,17 +384,54 @@ fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
     if app.confirm_cancel.is_some() {
         return vec![("y", "cancel pass"), ("any key", "keep")];
     }
+    if app.confirm_leave_cancel.is_some() {
+        return vec![("y", "cancel leave"), ("any key", "keep")];
+    }
     if app.editing.is_some() {
         return vec![("↵", "save"), ("esc", "cancel"), ("ctrl+u", "clear")];
+    }
+    if let Some(form) = &app.od {
+        if form.submitting {
+            return vec![("esc", "close (keeps applying)")];
+        }
+        return match form.focus {
+            OdFocus::Periods => vec![("space", "toggle"), ("↑↓", "period"), ("←→ tab", "type"), ("↵", "apply"), ("esc", "close")],
+            OdFocus::Reason => vec![
+                ("↵", "apply"),
+                ("tab", "leave type"),
+                ("↑↓", "periods"),
+                ("ctrl+v", "paste"),
+                ("ctrl+y", "copy"),
+                ("esc", "close"),
+            ],
+        };
     }
     match app.view {
         View::Run => vec![("↵", "run"), ("←→", "date"), ("↑↓", "field"), ("?", "help"), ("q", "quit")],
         View::Passes => vec![("a", "approve"), ("c", "cancel"), ("r", "refresh"), ("?", "help"), ("q", "quit")],
+        View::Leave => match app.lv.field {
+            LeaveField::Reason => {
+                vec![("↵", "next"), ("ctrl+s", "apply"), ("ctrl+v", "paste"), ("ctrl+y", "copy"), ("esc", "done")]
+            }
+            LeaveField::Periods => {
+                vec![("space", "toggle"), ("a", "all"), ("↑↓", "period"), ("ctrl+s", "apply"), ("?", "help"), ("q", "quit")]
+            }
+            LeaveField::Submit => vec![("↵", "apply"), ("↓/l", "recent"), ("↑", "form"), ("?", "help"), ("q", "quit")],
+            LeaveField::Recent => vec![("c", "cancel leave"), ("↑↓", "select"), ("esc", "form"), ("?", "help"), ("q", "quit")],
+            f if f.is_date() => {
+                vec![("←→", "±1 day"), ("e", "type date"), ("↑↓", "field"), ("ctrl+s", "apply"), ("?", "help"), ("q", "quit")]
+            }
+            _ => vec![("←→", "change"), ("↑↓", "field"), ("ctrl+s", "apply"), ("?", "help"), ("q", "quit")],
+        },
         View::Timetable => {
             vec![("←→", "day"), ("[ ]", "week"), ("t", "today"), ("r", "refresh"), ("?", "help"), ("q", "quit")]
         }
         View::Attendance if app.att_log.is_some() => {
-            vec![("esc", "back"), ("f", "filter"), ("↑↓", "scroll"), ("?", "help"), ("q", "quit")]
+            let mut v = vec![("esc", "back"), ("f", "filter"), ("↑↓", "select"), ("?", "help"), ("q", "quit")];
+            if app.selected_log_entry().is_some_and(|e| e.can_apply_od()) {
+                v.insert(0, ("↵", "apply OD"));
+            }
+            v
         }
         View::Attendance => vec![("↵", "log"), ("↑↓", "subject"), ("r", "refresh"), ("?", "help"), ("q", "quit")],
         View::Defaults if app.defaults_field.is_time() => {
@@ -592,7 +646,7 @@ fn draw_run_controls(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
         frame,
         r[0],
         "Defaults",
-        Line::from(vec![Span::styled("5", soft().add_modifier(Modifier::BOLD)), Span::styled(" edit", muted())]),
+        Line::from(vec![Span::styled("6", soft().add_modifier(Modifier::BOLD)), Span::styled(" edit", muted())]),
     );
     let card = Paragraph::new(card_lines).block(
         Block::bordered()
@@ -1657,10 +1711,17 @@ fn draw_attendance_log(frame: &mut Frame, app: &App, area: Rect) {
     let rows_area = body_below(body, 1);
     let cap = visible.len().min(rows_area.height as usize).max(1);
     app.att_log_capacity.set(cap);
-    let scroll = log.scroll.min(visible.len().saturating_sub(cap));
+    // Keep the selected row on screen.
+    let selected = log.selected.min(visible.len() - 1);
+    let mut scroll = log.scroll.min(visible.len().saturating_sub(cap));
+    if selected < scroll {
+        scroll = selected;
+    } else if selected >= scroll + cap {
+        scroll = selected + 1 - cap;
+    }
     let show_leave = body.width >= 60;
     let header = {
-        let mut h = vec!["DATE", "TIME", "STATUS"];
+        let mut h = vec!["  DATE", "TIME", "STATUS"];
         if show_leave {
             h.push("LEAVE");
         }
@@ -1668,29 +1729,45 @@ fn draw_attendance_log(frame: &mut Frame, app: &App, area: Rect) {
     };
     let rows_vec: Vec<Row> = visible
         .iter()
-        .map(|e| {
+        .enumerate()
+        .map(|(i, e)| {
             let date = e.date().map(|d| d.format("%a %d %b %Y").to_string()).unwrap_or_else(|| e.for_date.clone());
             let status = if e.present {
                 Span::styled("● Present", Style::default().fg(OK))
             } else {
                 Span::styled("○ Absent", Style::default().fg(ERR).add_modifier(Modifier::BOLD))
             };
+            let is_sel = i == selected;
             let mut cells = vec![
-                Cell::from(Span::raw(date)),
+                Cell::from(Line::from(vec![
+                    Span::styled(if is_sel { "▸ " } else { "  " }, accent()),
+                    Span::raw(date),
+                ])),
                 Cell::from(Span::styled(e.time_label(), soft())),
                 Cell::from(status),
             ];
             if show_leave {
                 cells.push(Cell::from(Span::styled(e.leave_label(), muted())));
             }
-            Row::new(cells)
+            let row = Row::new(cells);
+            if is_sel { row.style(Style::default().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD)) } else { row }
         })
         .collect();
-    let mut widths = vec![Constraint::Length(15), Constraint::Length(19), Constraint::Length(10)];
+    let mut widths = vec![Constraint::Length(17), Constraint::Length(19), Constraint::Length(10)];
     if show_leave {
         widths.push(Constraint::Min(6));
     }
+    let header_area = Rect { height: 1, ..body };
     frame.render_widget(Table::new(Vec::<Row>::new(), widths.clone()).header(header).column_spacing(3), body);
+    // What ↵ does on the selected row, right-aligned on the header line.
+    let hint = match visible.get(selected) {
+        Some(e) if e.can_apply_od() => {
+            Line::from(vec![Span::styled("↵ ", soft().bold()), Span::styled("apply OD", accent())])
+        }
+        Some(e) if !e.present => Line::from(Span::styled("leave on file", muted())),
+        _ => Line::default(),
+    };
+    frame.render_widget(Paragraph::new(hint).alignment(Alignment::Right), header_area);
     let (mut view, _) = scroll_view(rows_area, visible.len());
     let content = view.area();
     view.render_widget(Table::new(rows_vec, widths).column_spacing(3), content);
@@ -1716,6 +1793,602 @@ fn draw_attendance(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         draw_subjects(frame, app, a, min, rest);
     }
+}
+
+// ───────────────────────────── apply OD modal ─────────────────────────────
+
+/// `Label     value` row for the modal's context block.
+fn od_row(label: &str, value: Vec<Span<'static>>) -> Line<'static> {
+    let mut spans = vec![Span::styled(format!("{label:<10}"), muted())];
+    spans.extend(value);
+    Line::from(spans)
+}
+
+/// The Apply OD popup: context, leave type, the day's periods, and the focused Reason field.
+fn draw_od_modal(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(form) = &app.od else {
+        return;
+    };
+    // Content width (inside border + 1-cell padding on each side).
+    let w = (area.width as usize).saturating_sub(6).min(66);
+    let max_h = (area.height as usize).saturating_sub(2);
+    let label_w = 10;
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(od_row("Subject", vec![Span::styled(truncate(&form.subject, w - label_w), strong())]));
+    lines.push(od_row("Date", vec![Span::raw(date_words(form.date))]));
+    let periods_state = app.od_periods_state();
+    let periods: &[Period] = match &periods_state {
+        Fetch::Ready(p) => p,
+        _ => &[],
+    };
+    let time = {
+        let t = form.entry.time_label();
+        if t.is_empty() {
+            form.selected.first().and_then(|&i| periods.get(i)).map(Period::slot_label).unwrap_or_default()
+        } else {
+            t
+        }
+    };
+    lines.push(od_row("Time", vec![Span::styled(if time.is_empty() { "—".into() } else { time }, soft())]));
+
+    let leave = app.od_leave();
+    let chip = Style::default().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD);
+    let mut leave_spans =
+        vec![Span::styled("‹", accent()), Span::styled(format!(" {} ", leave.code), chip), Span::styled("›", accent())];
+    if !leave.text.is_empty() && !leave.text.eq_ignore_ascii_case(&leave.code) {
+        leave_spans.push(Span::styled(format!("  {}", truncate(&leave.text, 24)), soft()));
+    }
+    if app.leave_types_loading {
+        leave_spans.push(Span::styled(format!("  {} loading types", spinner(app)), muted()));
+    } else if app.leave_types_error.is_some() {
+        leave_spans.push(Span::styled("  couldn't load types", Style::default().fg(WARN)));
+    } else if app.leave_choices().len() > 1 {
+        leave_spans.push(Span::styled("  tab", soft().bold()));
+        leave_spans.push(Span::styled(" change", muted()));
+    }
+    lines.push(od_row("Leave", leave_spans));
+    lines.push(Line::default());
+
+    // Periods: header + rows (windowed around the cursor).
+    let footer_lines = 4 + usize::from(form.error.is_some()); // blank, reason, blank, hint (+ error)
+    let room = max_h.saturating_sub(lines.len() + 1 + footer_lines).max(1);
+    let note = match (&periods_state, form.matched) {
+        (Fetch::Ready(p), Some(how)) if !p.is_empty() => {
+            format!("{} of {} selected · {}", form.selected.len(), p.len(), how.label())
+        }
+        _ => String::new(),
+    };
+    lines.push(Line::from(vec![section("Periods"), Span::raw("  "), Span::styled(note, muted())]));
+    match &periods_state {
+        Fetch::Ready(p) if p.is_empty() => {
+            lines.push(Line::from(Span::styled("MyCamu lists no periods for this day.", Style::default().fg(WARN))));
+        }
+        Fetch::Ready(p) => {
+            let start = form.cursor.saturating_sub(room - 1).min(p.len().saturating_sub(room));
+            let name_w = p
+                .iter()
+                .filter(|x| parse_clock_range(&x.period_name).is_none())
+                .map(|x| x.period_name.chars().count())
+                .max()
+                .unwrap_or(0)
+                .clamp(6, 16);
+            for (i, period) in p.iter().enumerate().skip(start).take(room) {
+                let on = form.selected.binary_search(&i).is_ok();
+                let at = form.focus == OdFocus::Periods && i == form.cursor;
+                let slot = period.slot_label();
+                let mut spans = vec![
+                    Span::styled(if at { "▸ " } else { "  " }, accent()),
+                    if on {
+                        Span::styled("[✓] ", Style::default().fg(OK).add_modifier(Modifier::BOLD))
+                    } else {
+                        Span::styled("[ ] ", muted())
+                    },
+                ];
+                let name_style = if on { strong() } else { soft() };
+                // Periods named by their time (`9:00 AM - 9:50 AM`) show it once.
+                let name = if period.period_name.is_empty() || parse_clock_range(&period.period_name).is_some() {
+                    String::new()
+                } else {
+                    period.period_name.clone()
+                };
+                spans.push(Span::styled(format!("{:<name_w$}  ", truncate(&name, name_w)), name_style));
+                spans.push(Span::styled(format!("{slot:<19}"), if name.is_empty() { name_style } else { soft() }));
+                if !period.subject.is_empty() {
+                    spans.push(Span::styled(period.subject.clone(), muted()));
+                }
+                let mut line = Line::from(spans);
+                if line.width() > w {
+                    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                    line = Line::from(Span::styled(truncate(&text, w), name_style));
+                }
+                lines.push(if at { line.style(Style::default().bg(Color::Indexed(236))) } else { line });
+            }
+        }
+        Fetch::Failed(e) => {
+            lines.push(Line::from(Span::styled(
+                truncate(&format!("Couldn't load periods: {e}"), w),
+                Style::default().fg(ERR),
+            )));
+        }
+        _ => lines.push(Line::from(vec![
+            Span::styled(format!("{} ", spinner(app)), accent()),
+            Span::styled("Loading the day's periods…", soft()),
+        ])),
+    }
+
+    lines.push(Line::default());
+    let reason_row = lines.len();
+    let reason_label = Span::styled(
+        format!("{:<label_w$}", "Reason"),
+        if form.focus == OdFocus::Reason { accent().add_modifier(Modifier::BOLD) } else { muted() },
+    );
+    lines.push(Line::from(reason_label));
+    lines.push(Line::default());
+    if let Some(err) = &form.error {
+        lines.push(Line::from(Span::styled(truncate(err, w), Style::default().fg(ERR))));
+    }
+    let hint = if form.submitting {
+        Line::from(vec![
+            Span::styled(format!("{} ", spinner(app)), accent()),
+            Span::styled(format!("Applying {} for {}…", leave.code, date_words(form.date)), soft()),
+        ])
+    } else {
+        let mut spans: Vec<Span> = [("↵", "apply"), ("esc", "close"), ("↑↓ space", "periods"), ("ctrl+v", "paste")]
+            .iter()
+            .flat_map(|(k, l)| key_hint(k, l))
+            .collect();
+        spans.pop();
+        let line = Line::from(spans);
+        if line.width() > w { Line::from(key_hint("↵", "apply").into_iter().chain(key_hint("esc", "close")).collect::<Vec<_>>()) } else { line }
+    };
+    lines.push(hint.alignment(Alignment::Right));
+
+    let height = lines.len().min(max_h);
+    let body = Paragraph::new(lines).block(Block::new().padding(Padding::horizontal(1)));
+    let title = Line::from(vec![
+        Span::styled(" apply ", soft()),
+        Span::styled(leave.code.clone(), accent().add_modifier(Modifier::BOLD)),
+        Span::styled(" · period-wise ", soft()),
+    ]);
+    let popup = Popup::new(KnownSizeWrapper { inner: body, width: w + 2, height })
+        .title(title)
+        .border_set(border::ROUNDED)
+        .border_style(accent());
+    let mut state = PopupState::default();
+    frame.render_stateful_widget(popup, area, &mut state);
+
+    // The Reason `tui-input` sits on its row, right of the label.
+    let Some(pa) = *state.area() else {
+        return;
+    };
+    let y = pa.y + 1 + reason_row as u16;
+    if reason_row >= height || y >= pa.bottom().saturating_sub(1) {
+        return;
+    }
+    let x = pa.x + 2 + label_w as u16;
+    let field = Rect { x, y, width: (pa.right().saturating_sub(2)).saturating_sub(x), height: 1 };
+    let focused = form.focus == OdFocus::Reason && !form.submitting;
+    if form.reason.value().is_empty() && focused {
+        let ph = Paragraph::new(Span::styled("type or paste why (cmd/ctrl+v)", muted()))
+            .style(Style::default().bg(Color::Indexed(236)));
+        frame.render_widget(ph, field);
+        frame.set_cursor_position(Position::new(field.x, field.y));
+    } else {
+        draw_input(frame, &form.reason, field, false, focused);
+    }
+}
+
+// ───────────────────────────── leave / OD view ─────────────────────────────
+
+/// Width of the form's label column (`▸ ` + label).
+const LV_LABEL: usize = 11;
+/// Form rows besides the scope's extras: heading, gap, type, scope, start, end, reason, error, apply.
+const LV_FIXED: u16 = 9;
+
+/// Rows the checklist gets: every period if there's room, at least one (for state messages).
+fn lv_period_rows(app: &App, max: u16) -> u16 {
+    let wanted = match app.lv_periods_state() {
+        Fetch::Ready(p) => p.len().max(1),
+        _ => 1,
+    };
+    (wanted as u16).clamp(1, max.max(1))
+}
+
+/// Height of the form for its scope (`k` = checklist rows).
+fn lv_form_height(scope: LeaveScope, k: u16) -> u16 {
+    match scope {
+        LeaveScope::FullDay => LV_FIXED,
+        LeaveScope::HalfDay => LV_FIXED + 2,
+        LeaveScope::PeriodWise => LV_FIXED + 1 + k,
+    }
+}
+
+fn draw_leave(frame: &mut Frame, app: &App, area: Rect) {
+    if area.width >= 100 {
+        let [left, _, right] =
+            Layout::horizontal([Constraint::Length(60), Constraint::Length(3), Constraint::Min(30)]).areas(area);
+        let k = lv_period_rows(app, area.height.saturating_sub(LV_FIXED + 1));
+        draw_leave_form(frame, app, left, k);
+        draw_recent_leaves(frame, app, right);
+        return;
+    }
+    // Stacked: the form on top, Recent below with at least four rows when possible.
+    let k = lv_period_rows(app, area.height.saturating_sub(LV_FIXED + 1 + 1 + 4));
+    let form_h = lv_form_height(app.lv.scope, k).min(area.height);
+    let [form, _, recent] =
+        Layout::vertical([Constraint::Length(form_h), Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    draw_leave_form(frame, app, form, k);
+    if recent.height >= 3 {
+        draw_recent_leaves(frame, app, recent);
+    }
+}
+
+/// `▸ Label    ` and the rest of the row.
+fn lv_label(frame: &mut Frame, app: &App, area: Rect, field: LeaveField) -> Rect {
+    let focused = app.lv.field == field;
+    let style = if focused { accent().add_modifier(Modifier::BOLD) } else { muted() };
+    spans_then(
+        frame,
+        area,
+        vec![
+            Span::styled(if focused { "▸ " } else { "  " }, accent()),
+            Span::styled(format!("{:<w$}", field.label(), w = LV_LABEL - 2), style),
+        ],
+        0,
+    )
+}
+
+/// `‹ value ›` (accented arrows when focused).
+fn lv_cycler(text: String, focused: bool) -> Vec<Span<'static>> {
+    let arrows = if focused { accent() } else { muted() };
+    vec![
+        Span::styled("‹ ", arrows),
+        Span::styled(text, if focused { strong() } else { Style::default() }),
+        Span::styled(" ›", arrows),
+    ]
+}
+
+fn draw_lv_date(frame: &mut Frame, app: &App, area: Rect, field: LeaveField) {
+    let value = lv_label(frame, app, area, field);
+    if let Some(e) = app.editing.as_ref().filter(|e| e.target == EditTarget::Leave(field)) {
+        let input = Rect { width: value.width.min(20), ..value };
+        draw_input(frame, &e.input, input, false, true);
+        let hint = Rect { x: input.right(), width: value.width - input.width, ..value };
+        frame.render_widget(Paragraph::new(Span::styled("  17 Dec 2026 · 2026-12-17", muted())), hint);
+        return;
+    }
+    let lv = &app.lv;
+    let d = match field {
+        LeaveField::End => lv.end,
+        LeaveField::Partial => lv.partial,
+        _ => lv.start,
+    };
+    let suffix = if field == LeaveField::End {
+        let days = (lv.end - lv.start).num_days() + 1;
+        format!("  ·  {days} day{}", if days == 1 { "" } else { "s" })
+    } else {
+        String::new()
+    };
+    let long = d.format("%a, %-d %B %Y").to_string();
+    let text = if long.chars().count() + 4 + suffix.chars().count() <= value.width as usize {
+        long
+    } else {
+        d.format("%a, %-d %b %Y").to_string()
+    };
+    let mut spans = lv_cycler(text, lv.field == field);
+    spans.push(Span::styled(suffix, muted()));
+    frame.render_widget(Paragraph::new(Line::from(spans)), value);
+}
+
+fn draw_leave_form(frame: &mut Frame, app: &App, area: Rect, k: u16) {
+    let lv = &app.lv;
+    let leave = app.lv_leave();
+    let right = if app.leave_types_loading {
+        Line::from(vec![Span::styled(format!("{} ", spinner(app)), accent()), Span::styled("loading types", muted())])
+    } else {
+        Line::from(vec![Span::styled("ctrl+s", soft().bold()), Span::styled(" apply", muted())])
+    };
+    heading(frame, Rect { height: 1, ..area }, "Apply leave / OD", right);
+
+    let mut heights = vec![1, 1, 1, 1, 1, 1];
+    match lv.scope {
+        LeaveScope::FullDay => {}
+        LeaveScope::HalfDay => heights.extend([1, 1]),
+        LeaveScope::PeriodWise => heights.extend([1, k]),
+    }
+    heights.extend([1, 1, 1]);
+    let r = rows(area, &heights);
+    let mut i = 2;
+    let mut next = || {
+        i += 1;
+        r[i - 1]
+    };
+
+    // Type
+    let row = next();
+    let value = lv_label(frame, app, row, LeaveField::Type);
+    let mut spans = lv_cycler(leave.short().to_string(), lv.field == LeaveField::Type);
+    if !leave.text.is_empty() && !leave.text.eq_ignore_ascii_case(leave.short()) {
+        spans.push(Span::styled(format!("  {}", truncate(&leave.text, 22)), soft()));
+    }
+    if app.leave_types_error.is_some() {
+        spans.push(Span::styled("  couldn't load types", Style::default().fg(WARN)));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), value);
+
+    // Scope
+    let row = next();
+    let value = lv_label(frame, app, row, LeaveField::Scope);
+    frame.render_widget(Paragraph::new(Line::from(lv_cycler(lv.scope.label().into(), lv.field == LeaveField::Scope))), value);
+
+    draw_lv_date(frame, app, next(), LeaveField::Start);
+    draw_lv_date(frame, app, next(), LeaveField::End);
+
+    match lv.scope {
+        LeaveScope::FullDay => {}
+        LeaveScope::HalfDay => {
+            draw_lv_date(frame, app, next(), LeaveField::Partial);
+            let row = next();
+            let value = lv_label(frame, app, row, LeaveField::Session);
+            let mut spans = lv_cycler(lv.session.code().into(), lv.field == LeaveField::Session);
+            let note = if lv.session == crate::leave::Session::Am { "  morning" } else { "  afternoon" };
+            spans.push(Span::styled(note, muted()));
+            frame.render_widget(Paragraph::new(Line::from(spans)), value);
+        }
+        LeaveScope::PeriodWise => {
+            let head = next();
+            let list = next();
+            draw_lv_periods(frame, app, head, list);
+        }
+    }
+
+    // Reason
+    let row = next();
+    let value = lv_label(frame, app, row, LeaveField::Reason);
+    let focused = lv.field == LeaveField::Reason && !lv.submitting && app.editing.is_none();
+    if lv.reason.value().is_empty() && focused {
+        let ph = Paragraph::new(Span::styled("type or paste why (cmd/ctrl+v)", muted()))
+            .style(Style::default().bg(Color::Indexed(236)));
+        frame.render_widget(ph, value);
+        frame.set_cursor_position(Position::new(value.x, value.y));
+    } else {
+        draw_input(frame, &lv.reason, value, false, focused);
+    }
+
+    // Error (or a calm gap)
+    let row = next();
+    if let Some(err) = &lv.error {
+        let text = truncate(err, (row.width as usize).saturating_sub(2));
+        frame.render_widget(Paragraph::new(Span::styled(format!("  {text}"), Style::default().fg(ERR))), row);
+    }
+
+    // Apply
+    let row = next();
+    let focused = lv.field == LeaveField::Submit;
+    let line = if lv.submitting {
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                format!(" {} Applying {}… ", spinner(app), leave.short()),
+                Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+            ),
+        ])
+    } else {
+        let style = if focused {
+            Style::default().fg(Color::Black).bg(OK).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(OK).add_modifier(Modifier::BOLD)
+        };
+        let days = (lv.end - lv.start).num_days() + 1;
+        let detail = match lv.scope {
+            LeaveScope::FullDay => format!("{days} day{}", if days == 1 { "" } else { "s" }),
+            LeaveScope::HalfDay => format!("{} half · {}", lv.session.code(), lv.partial.format("%a %d %b")),
+            LeaveScope::PeriodWise => {
+                let n = app.lv_selected_ids().len();
+                format!("{n} period{}", if n == 1 { "" } else { "s" })
+            }
+        };
+        Line::from(vec![
+            Span::styled(if focused { "▸ " } else { "  " }, accent()),
+            Span::styled(format!(" ▶ Apply {} ", truncate(leave.short(), 16)), style),
+            Span::styled(format!("   {detail}"), muted()),
+        ])
+    };
+    frame.render_widget(Paragraph::new(line), row);
+}
+
+/// The `Periods` header row and the `tui-checkbox` checklist under it.
+fn draw_lv_periods(frame: &mut Frame, app: &App, head: Rect, list: Rect) {
+    let lv = &app.lv;
+    let value = lv_label(frame, app, head, LeaveField::Periods);
+    let state = app.lv_periods_state();
+    let note: Line = match &state {
+        Fetch::Ready(p) if p.is_empty() => Line::from(Span::styled("none listed for these dates", Style::default().fg(WARN))),
+        Fetch::Ready(p) => Line::from(vec![
+            Span::styled(format!("{} of {} selected", app.lv_selected_ids().len(), p.len()), soft()),
+            Span::styled("  ·  space toggle · a all", muted()),
+        ]),
+        Fetch::Loading => Line::from(vec![
+            Span::styled(format!("{} ", spinner(app)), accent()),
+            Span::styled("loading periods…", muted()),
+        ]),
+        Fetch::Failed(_) => Line::from(Span::styled("couldn't load · r retries", Style::default().fg(ERR))),
+        Fetch::NotSignedIn => Line::from(Span::styled("sign in to load periods", muted())),
+        Fetch::NeedsResignIn => Line::from(Span::styled("ctrl+l: sign in once more", muted())),
+    };
+    frame.render_widget(Paragraph::new(note), value);
+
+    let Fetch::Ready(periods) = state else {
+        if let Fetch::Failed(e) = state {
+            let r = Rect { x: list.x + LV_LABEL as u16, width: list.width.saturating_sub(LV_LABEL as u16), height: 1, ..list };
+            frame.render_widget(Paragraph::new(Span::styled(truncate(e, r.width as usize), muted())), r);
+        }
+        return;
+    };
+    let room = list.height as usize;
+    if room == 0 || periods.is_empty() {
+        return;
+    }
+    let start = lv.cursor.saturating_sub(room - 1).min(periods.len().saturating_sub(room));
+    let focused = lv.field == LeaveField::Periods;
+    let name_w = periods
+        .iter()
+        .filter(|p| parse_clock_range(&p.period_name).is_none())
+        .map(|p| p.period_name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(0, 12);
+    for (row, (i, p)) in periods.iter().enumerate().skip(start).take(room).enumerate() {
+        let r = Rect { y: list.y + row as u16, height: 1, ..list };
+        let at = focused && i == lv.cursor;
+        let on = lv.selected.contains(&p.id);
+        let rest = spans_then(
+            frame,
+            r,
+            vec![Span::raw(" ".repeat(LV_LABEL - 2)), Span::styled(if at { "▸ " } else { "  " }, accent())],
+            0,
+        );
+        let name = if p.period_name.is_empty() || parse_clock_range(&p.period_name).is_some() {
+            String::new()
+        } else {
+            truncate(&p.period_name, name_w)
+        };
+        let mut label = vec![];
+        if name_w > 0 {
+            label.push(Span::styled(format!("{name:<name_w$}  "), if on { strong() } else { soft() }));
+        }
+        label.push(Span::styled(p.slot_label(), if name.is_empty() && on { strong() } else { soft() }));
+        if !p.subject.is_empty() {
+            label.push(Span::styled(format!("  {}", p.subject), muted()));
+        }
+        let mut line = Line::from(label);
+        let room = (rest.width as usize).saturating_sub(4);
+        if line.width() > room {
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            line = Line::from(Span::styled(truncate(&text, room), soft()));
+        }
+        if at {
+            frame.render_widget(Block::new().style(Style::default().bg(Color::Indexed(236))), rest);
+        }
+        frame.render_widget(checkbox(line, on, at), rest);
+    }
+}
+
+/// `● Submitted` / `● Approved` / `● Rejected` / `○ Cancelled`.
+fn leave_status_badge(rec: &LeaveRecord) -> Span<'static> {
+    match rec.status_kind() {
+        LeaveStatus::Submitted => Span::styled("● Submitted", Style::default().fg(WARN)),
+        LeaveStatus::Approved => Span::styled("● Approved", Style::default().fg(OK)),
+        LeaveStatus::Rejected => Span::styled("● Rejected", Style::default().fg(ERR)),
+        LeaveStatus::Cancelled => Span::styled("○ Cancelled", muted()),
+        LeaveStatus::Other => Span::styled(format!("● {}", truncate(&rec.status, 9)), soft()),
+    }
+}
+
+fn leave_type_pill(rec: &LeaveRecord) -> Span<'static> {
+    let ty = if rec.leave_type.is_empty() { "Leave" } else { rec.leave_type.as_str() };
+    let inactive = matches!(rec.status_kind(), LeaveStatus::Cancelled | LeaveStatus::Rejected);
+    pill(&truncate(ty, 8), if inactive { Color::Indexed(240) } else { ACCENT })
+}
+
+fn draw_recent_leaves(frame: &mut Frame, app: &App, area: Rect) {
+    let lv = &app.lv;
+    let focused = lv.field == LeaveField::Recent;
+    let right = if app.leaves.is_empty() {
+        Line::default()
+    } else if focused {
+        Line::from(Span::styled(format!("{}/{}", lv.recent_idx + 1, app.leaves.len()), soft()))
+    } else {
+        Line::from(vec![
+            Span::styled(format!("{} total", app.leaves.len()), muted()),
+            Span::styled("   l ", soft().bold()),
+            Span::styled("browse", muted()),
+        ])
+    };
+    heading(frame, Rect { height: 1, ..area }, "Recent leaves & ODs", right);
+    let body = body_below(area, 2);
+    if body.height == 0 {
+        return;
+    }
+    if app.leaves.is_empty() {
+        let msg = if app.ctx.is_none() { "Not signed in — press ctrl+l." } else { "No leaves or ODs yet." };
+        frame.render_widget(Paragraph::new(Span::styled(msg, soft())), body);
+        return;
+    }
+    let n = app.leaves.len();
+    let detail_h: u16 = if focused && body.height >= 4 { 2 } else { 0 };
+    let rows_area = Rect { height: (body.height - detail_h).min(n as u16), ..body };
+    let cap = n.min(rows_area.height as usize).max(1);
+    app.lv_recent_capacity.set(cap);
+    let selected = lv.recent_idx.min(n - 1);
+    let scroll = if focused { (selected + 1).saturating_sub(cap) } else { 0 };
+    let date_w = app.leaves.iter().map(|r| r.range_words().chars().count()).max().unwrap_or(10).clamp(10, 23) as u16 + 2;
+    let rows_vec: Vec<Row> = app
+        .leaves
+        .iter()
+        .enumerate()
+        .map(|(i, rec)| {
+            let at = focused && i == selected;
+            let dim = matches!(rec.status_kind(), LeaveStatus::Cancelled);
+            let base = if dim { muted() } else { Style::default() };
+            let row = Row::new(vec![
+                Cell::from(Line::from(vec![
+                    Span::styled(if at { "▸ " } else { "  " }, accent()),
+                    Span::styled(rec.range_words(), base),
+                ])),
+                Cell::from(leave_type_pill(rec)),
+                Cell::from(Span::styled(rec.reason.clone(), if dim { muted() } else { soft() })),
+                Cell::from(leave_status_badge(rec)),
+            ]);
+            if at { row.style(Style::default().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD)) } else { row }
+        })
+        .collect();
+    let widths = [Constraint::Length(date_w), Constraint::Length(10), Constraint::Min(4), Constraint::Length(11)];
+    let (mut view, _) = scroll_view(rows_area, n);
+    let content = view.area();
+    view.render_widget(Table::new(rows_vec, widths).column_spacing(2), content);
+    let mut state = ScrollViewState::with_offset(Position::new(0, scroll as u16));
+    frame.render_stateful_widget(view, rows_area, &mut state);
+
+    if detail_h > 0
+        && let Some(rec) = app.leaves.get(selected)
+    {
+        let d = Rect { y: rows_area.bottom() + 1, height: 1, ..body };
+        let mut spans = vec![Span::raw("  ")];
+        if !rec.reject_reason.is_empty() {
+            spans.push(Span::styled(format!("rejected: {}", rec.reject_reason), Style::default().fg(ERR)));
+        } else if rec.can_cancel() {
+            spans.push(Span::styled("c", soft().bold()));
+            spans.push(Span::styled(" cancels this leave", muted()));
+        } else {
+            spans.push(Span::styled(format!("{} · can't be cancelled", rec.status_kind().label()), muted()));
+        }
+        let line = Line::from(spans);
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        if text.chars().count() > d.width as usize {
+            frame.render_widget(Paragraph::new(Span::styled(truncate(&text, d.width as usize), muted())), d);
+        } else {
+            frame.render_widget(Paragraph::new(line), d);
+        }
+    }
+}
+
+/// `Cancel OD for Thu 17 Dec?` — the `tui-popup` confirmation over the Leave view.
+fn draw_leave_cancel_confirm(frame: &mut Frame, rec: &LeaveRecord, area: Rect) {
+    let ty = if rec.leave_type.is_empty() { "leave" } else { rec.leave_type.as_str() };
+    let lines = vec![
+        Line::from(Span::styled(format!("Cancel {ty} for {}?", rec.range_words()), strong())),
+        Line::from(Span::styled(truncate(&format!("“{}”  ·  {}", rec.reason, rec.status_kind().label()), 52), muted())),
+        Line::default(),
+        Line::from(vec![
+            Span::styled("y", Style::default().fg(ERR).add_modifier(Modifier::BOLD)),
+            Span::styled(" cancel leave     ", muted()),
+            Span::styled("any key", soft().add_modifier(Modifier::BOLD)),
+            Span::styled(" keep it", muted()),
+        ]),
+    ];
+    draw_modal(frame, area, Line::from(Span::styled(" cancel leave ", soft())), Style::default().fg(WARN), lines, 0);
 }
 
 // ───────────────────────────── login ─────────────────────────────
@@ -1860,6 +2533,19 @@ fn help_group(view: View) -> (&'static str, &'static [(&'static str, &'static st
             "Passes",
             &[("a / A", "approve selected / all pending"), ("c", "cancel (asks first)"), ("r", "refresh")],
         ),
+        View::Leave => (
+            "Leave / OD",
+            &[
+                ("↑ ↓  ↵", "move through the form"),
+                ("← → / space", "change type · scope · AM/PM"),
+                ("dates  ← → / [ ]", "±1 / ±7 days · e types one"),
+                ("periods  space a", "toggle one · select all"),
+                ("reason  ctrl+v/y", "paste / copy (cmd+v too)"),
+                ("ctrl+s / ↵ Apply", "apply the leave"),
+                ("↓ past Apply · l", "recent leaves · c cancels"),
+                ("t · r", "today · refresh"),
+            ],
+        ),
         View::Timetable => (
             "Timetable",
             &[
@@ -1873,10 +2559,12 @@ fn help_group(view: View) -> (&'static str, &'static [(&'static str, &'static st
         View::Attendance => (
             "Attendance",
             &[
-                ("↑ ↓", "select subject"),
-                ("↵", "open its attendance log"),
+                ("↑ ↓  ↵", "select subject · open its log"),
                 ("f", "log: absent · present · all"),
-                ("esc / ⌫", "back to subjects"),
+                ("log  ↵ on absent", "apply OD for that period"),
+                ("OD  tab · ↑↓ space", "leave type · pick periods"),
+                ("OD  ctrl+v / ctrl+y", "paste / copy the reason"),
+                ("esc / ⌫", "close OD · back to subjects"),
                 ("r", "refresh"),
             ],
         ),
@@ -1898,9 +2586,9 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
     let everywhere: (&str, &[(&str, &str)]) = (
         "Everywhere",
         &[
-            ("1–5 / tab", "switch view"),
-            ("ctrl+s", "run now"),
-            ("ctrl+r", "refresh passes"),
+            ("1–6 / tab", "switch view"),
+            ("ctrl+s", "run now (apply on Leave)"),
+            ("ctrl+r", "refresh passes & leaves"),
             ("ctrl+l", "sign in / switch account"),
             ("q / esc", "quit"),
         ],
@@ -1929,7 +2617,7 @@ mod tests {
     use super::*;
     use crate::academics::tests::{sample_attendance_output, sample_timetable_output};
     use crate::academics::{AttendanceLogEntry, Holiday};
-    use crate::app::tests::{record, signed_in, test_app, thu};
+    use crate::app::tests::{leave_rec, record, signed_in, test_app, thu};
     use crate::app::{AttendanceLogView, LogEntry, View};
     use serde_json::json;
     use ratatui::Terminal;
@@ -1999,7 +2687,7 @@ mod tests {
     fn open_log(app: &mut App, filter: LogFilter) {
         let subject = app.att.as_ref().unwrap().subjects[1].clone();
         app.att_log_cache.insert(subject.id.clone(), sample_log());
-        app.att_log = Some(AttendanceLogView { subject, filter, scroll: 0, loading: false, error: None });
+        app.att_log = Some(AttendanceLogView { filter, ..AttendanceLogView::new(subject) });
     }
 
     fn footer(s: &str) -> &str {
@@ -2012,7 +2700,7 @@ mod tests {
         for (w, h) in SIZES {
             let s = render(&app, w, h);
             assert!(s.contains("camu"), "{w}x{h}\n{s}");
-            assert!(s.contains("1 Run") && s.contains("5 Def"), "numbered tabs\n{s}");
+            assert!(s.contains("1 Run") && s.contains("3 Leave") && s.contains("6 Def"), "numbered tabs\n{s}");
             assert!(s.contains("CRON OFF"));
             assert!(s.contains("Week End Gate Pass"));
             assert!(
@@ -2155,17 +2843,31 @@ mod tests {
         app.view = View::Timetable;
         let wide = render(&app, 120, 36);
         let top = wide.lines().next().unwrap();
-        for label in ["1 Run", "2 Passes 1", "3 Timetable", "4 Attendance", "5 Defaults", "Jane Doe", "CRON OFF"] {
+        for label in
+            ["1 Run", "2 Passes 1", "3 Leave", "4 Timetable", "5 Attendance", "6 Defaults", "Jane Doe", "CRON OFF"]
+        {
             assert!(top.contains(label), "missing {label}: {top}");
         }
-        let narrow = render(&app, 80, 24);
-        let top = narrow.lines().next().unwrap();
-        assert!(top.contains("CRON OFF") && top.contains("3 ") && top.contains("5 "), "{top}");
+        // 80 cols: compact labels, two spaces apart, one line, nothing clipped.
+        for v in View::ALL {
+            app.view = v;
+            let narrow = render(&app, 80, 24);
+            let top = narrow.lines().next().unwrap();
+            assert!(
+                top.contains("1 Run  2 Pass 1  3 Leave  4 Time  5 Att  6 Def") && top.contains("CRON OFF"),
+                "{v:?}: {top}"
+            );
+            assert!(top.contains("Jane Doe"), "{top}");
+            assert!(narrow.lines().nth(1).unwrap().starts_with('─'), "top bar never wraps");
+        }
         let tight = render(&app, 64, 20);
         let top = tight.lines().next().unwrap();
-        for label in ["1 Run", "2 Pass", "3 Time", "4 Att", "5 Def", "CRON OFF"] {
+        for label in ["1 Run", "2 Pass", "3 Leave", "4 Time", "5 Att", "6 Def", "CRON OFF"] {
             assert!(top.contains(label), "short labels at 64 cols: {top}");
         }
+        let min = render(&app, MIN_WIDTH, MIN_HEIGHT);
+        let top = min.lines().next().unwrap();
+        assert!(top.contains("6 Def") && top.contains("CRON OFF"), "fits at the minimum width: {top}");
     }
 
     #[test]
@@ -2574,6 +3276,279 @@ mod tests {
         assert_eq!(app.att_log_capacity.get(), 12, "13 body rows minus the header");
     }
 
+    /// The OS log (filter All) with the 10 Dec absence selected and its periods cached.
+    fn app_with_od_modal() -> App {
+        let mut app = with_attendance(populated());
+        app.status.text = "Ready.".into();
+        open_log(&mut app, LogFilter::Absent);
+        app.att_log.as_mut().unwrap().selected = 1;
+        let periods =
+            DayTimetable::from_output(&crate::leave::tests::uniq_periods_output()).unwrap().periods;
+        let date = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        app.od_periods_cache.insert(date, periods);
+        app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Enter));
+        assert!(app.od.is_some(), "↵ opens the modal");
+        app
+    }
+
+    #[test]
+    fn attendance_log_highlights_the_selected_row() {
+        let mut app = with_attendance(populated());
+        app.status.text = "Ready.".into();
+        open_log(&mut app, LogFilter::All);
+        app.att_log.as_mut().unwrap().selected = 2;
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            let row = s.lines().find(|l| l.contains("▸ Thu 10 Dec 2026")).unwrap_or_else(|| panic!("{w}x{h}\n{s}"));
+            assert!(row.contains("○ Absent"), "{row}");
+            assert!(!s.contains("▸ Tue 15 Dec"), "one highlighted row\n{s}");
+            let header = s.lines().find(|l| l.contains("DATE") && l.contains("STATUS")).unwrap();
+            assert!(header.contains("↵ apply OD"), "hint on the header: {header}");
+            assert!(footer(&s).contains("apply OD"), "{}", footer(&s));
+        }
+        // The highlight is a real background, not just the marker.
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let s = text(&buf);
+        let y = s.lines().position(|l| l.contains("▸ Thu 10 Dec 2026")).unwrap() as u16;
+        let x = s.lines().nth(y as usize).unwrap().chars().position(|c| c == 'T').unwrap() as u16;
+        assert_eq!(buf[(x, y)].bg, Color::Indexed(236));
+
+        // A present row: no OD hint; an absent row with a leave says so.
+        app.att_log.as_mut().unwrap().selected = 1;
+        let s = render(&app, 80, 24);
+        assert!(s.contains("▸ Mon 14 Dec 2026") && !s.contains("apply OD"), "{s}");
+        app.att_log.as_mut().unwrap().selected = 0;
+        let s = render(&app, 120, 36);
+        assert!(s.contains("leave on file") && !footer(&s).contains("apply OD"), "{s}");
+        // A selection past the screen scrolls into view.
+        let id = app.att_log.as_ref().unwrap().subject.id.clone();
+        app.att_log_cache.insert(id, (0..30).flat_map(|_| sample_log()).collect());
+        app.att_log.as_mut().unwrap().selected = 89;
+        let s = render(&app, 80, 24);
+        assert!(s.contains("▸ Thu 10 Dec 2026"), "last row visible\n{s}");
+    }
+
+    #[test]
+    fn od_modal_renders_with_a_focused_reason() {
+        let mut app = app_with_od_modal();
+        app.handle_paste("Smart India Hackathon\nfinals");
+        for (w, h) in SIZES {
+            let (s, cursor) = render_with_cursor(&app, w, h);
+            for want in [
+                "apply OD · period-wise",
+                "Operating Systems",
+                "Thu, 10 Dec 2026",
+                "11:00 – 11:50 AM",
+                "PERIODS",
+                "1 of 5 selected · matched by time",
+                "[✓] Period 3  11:00 – 11:50 AM   Operating Systems",
+                "[ ] Period 2",
+                "[ ]           9:00 – 9:50 AM",
+                "Reason",
+                "Smart India Hackathon finals",
+                "╭",
+                "╯",
+            ] {
+                assert!(s.contains(want), "missing {want:?} at {w}x{h}\n{s}");
+            }
+            assert!(s.contains("‹ OD ›"), "leave chip\n{s}");
+            let (x, y) = cursor.expect("reason field has the cursor");
+            let row: Vec<char> = s.lines().nth(y as usize).unwrap().chars().collect();
+            let before: String = row[..x as usize].iter().collect();
+            assert!(before.contains("Reason") && before.ends_with("finals"), "cursor after the reason: {before:?}");
+            assert!(footer(&s).contains("apply") && footer(&s).contains("esc"), "{}", footer(&s));
+            assert_eq!(s.lines().count(), h as usize);
+        }
+
+        // Leave types, period focus, errors and submitting.
+        app.leave_types = Some(vec![
+            crate::leave::LeaveType { code: "ML".into(), text: "Medical Leave".into() },
+            crate::leave::LeaveType { code: "OD".into(), text: "On Duty".into() },
+        ]);
+        app.od.as_mut().unwrap().focus = crate::app::OdFocus::Periods;
+        app.od.as_mut().unwrap().error = Some("Select at least one period (↑↓ then space).".into());
+        for (w, h) in SIZES {
+            let (s, cursor) = render_with_cursor(&app, w, h);
+            assert!(s.contains("On Duty") && s.contains("tab change"), "{s}");
+            assert!(s.contains("▸ [✓] Period 3"), "period cursor\n{s}");
+            assert!(s.contains("Select at least one period"), "{s}");
+            assert!(footer(&s).contains("toggle"), "{}", footer(&s));
+            assert_eq!(cursor, None, "no text cursor while picking periods");
+        }
+        app.od.as_mut().unwrap().submitting = true;
+        assert!(render(&app, 80, 24).contains("Applying OD for Thu, 10 Dec 2026"));
+
+        // Loading and failed periods; empty reason placeholder.
+        let mut app = app_with_od_modal();
+        app.od_periods_cache.clear();
+        app.od.as_mut().unwrap().matched = None;
+        app.od.as_mut().unwrap().selected.clear();
+        let (s, cursor) = render_with_cursor(&app, 80, 24);
+        assert!(s.contains("Loading the day's periods") && s.contains("type or paste why"), "{s}");
+        assert!(cursor.is_some());
+        app.od_periods_errors.insert(NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(), "HTTP 500".into());
+        assert!(render(&app, 120, 36).contains("Couldn't load periods: HTTP 500"));
+    }
+
+    #[test]
+    fn leave_view_renders_each_scope_at_both_sizes() {
+        for scope in LeaveScope::ALL {
+            let mut app = leave_view(scope);
+            app.handle_paste("Smart India Hackathon\nfinals");
+            for (w, h) in SIZES {
+                let (s, cursor) = render_with_cursor(&app, w, h);
+                assert_eq!(s.lines().count(), h as usize);
+                for want in [
+                    "APPLY LEAVE / OD",
+                    "ctrl+s apply",
+                    "‹ OD ›",
+                    "Scope",
+                    scope.label(),
+                    "Start",
+                    "Thu, 17 December 2026",
+                    "Fri, 18 December 2026",
+                    "2 days",
+                    "Reason",
+                    "Smart India Hackathon finals",
+                    "▶ Apply OD",
+                    "RECENT LEAVES & ODS",
+                    "Fri 18 Dec",
+                    "● Submitted",
+                    "● Rejected",
+                ] {
+                    assert!(s.contains(want), "{scope:?} {w}x{h}: missing {want:?}\n{s}");
+                }
+                match scope {
+                    LeaveScope::FullDay => assert!(!s.contains("Session") && !s.contains("Periods"), "{s}"),
+                    LeaveScope::HalfDay => {
+                        assert!(s.contains("Half on") && s.contains("‹ AM ›") && s.contains("AM half · Fri 18 Dec"), "{s}")
+                    }
+                    LeaveScope::PeriodWise => {
+                        for want in ["1 of 5 selected", "[✓] Period 3  11:00 – 11:50 AM  Operating Systems", "[ ] Period 2", "1 period"] {
+                            assert!(s.contains(want), "{w}x{h}: missing {want:?}\n{s}");
+                        }
+                    }
+                }
+                // Reason is focused after the paste: a real cursor right after the text.
+                let (x, y) = cursor.expect("reason has the cursor");
+                let row: Vec<char> = s.lines().nth(y as usize).unwrap().chars().collect();
+                let before: String = row[..x as usize].iter().collect();
+                assert!(before.contains("Reason") && before.ends_with("finals"), "{before:?}");
+                assert!(footer(&s).contains("paste") && footer(&s).contains("apply"), "{}", footer(&s));
+            }
+            // At 120 cols the form and Recent sit side by side on the same rows.
+            let s = render(&app, 120, 36);
+            let row = s.lines().find(|l| l.contains("APPLY LEAVE / OD")).unwrap();
+            assert!(row.contains("RECENT LEAVES & ODS"), "{row}");
+            // At 80 cols Recent stacks below the form.
+            let s = render(&app, 80, 24);
+            let (form_y, recent_y) = (
+                s.lines().position(|l| l.contains("APPLY LEAVE / OD")).unwrap(),
+                s.lines().position(|l| l.contains("RECENT LEAVES & ODS")).unwrap(),
+            );
+            assert!(recent_y > form_y + 8, "{s}");
+        }
+    }
+
+    #[test]
+    fn leave_view_states_focus_and_cancel_modal() {
+        let mut app = leave_view(LeaveScope::PeriodWise);
+        // Period focus: marker on the cursor row, period footer, no text cursor.
+        app.lv.field = LeaveField::Periods;
+        app.lv.cursor = 1;
+        for (w, h) in SIZES {
+            let (s, cursor) = render_with_cursor(&app, w, h);
+            assert!(s.contains("▸ [ ] Period 2") && s.contains("▸ Periods"), "{s}");
+            assert!(footer(&s).contains("toggle") && footer(&s).contains("all"), "{}", footer(&s));
+            assert_eq!(cursor, None);
+        }
+        // Loading / failed periods; empty reason placeholder.
+        app.lv_periods_cache.clear();
+        assert!(render(&app, 80, 24).contains("loading periods"));
+        app.lv_periods_errors.insert(app.lv.range(), "HTTP 500".into());
+        let s = render(&app, 120, 36);
+        assert!(s.contains("couldn't load · r retries") && s.contains("HTTP 500"), "{s}");
+        app.lv.field = LeaveField::Reason;
+        assert!(render(&app, 80, 24).contains("type or paste why"));
+        // Errors show inline above Apply; submitting shows a spinner.
+        app.lv.field = LeaveField::Submit;
+        app.lv.error = Some("Select at least one period (space toggles, a selects all).".into());
+        assert!(render(&app, 80, 24).contains("Select at least one period"));
+        app.lv.submitting = true;
+        assert!(render(&app, 80, 24).contains("Applying OD…"));
+        app.lv.submitting = false;
+        // Institute leave types: code chip + label.
+        app.leave_types = Some(vec![crate::leave::LeaveType { code: "ML".into(), text: "Medical Leave".into() }]);
+        let s = render(&app, 80, 24);
+        assert!(s.contains("‹ ML ›  Medical Leave") && s.contains("▶ Apply ML"), "{s}");
+
+        // Recent focus: highlighted row, detail line, cancel footer.
+        app.lv.field = LeaveField::Recent;
+        app.lv.recent_idx = 1;
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            assert!(s.contains("▸ Tue 08 Dec") && s.contains("2/3"), "{w}x{h}\n{s}");
+            assert!(footer(&s).contains("cancel leave"), "{}", footer(&s));
+        }
+        assert!(render(&app, 120, 36).contains("rejected: No proof attached"));
+        app.lv.recent_idx = 0;
+        assert!(render(&app, 120, 36).contains("c cancels this leave"));
+        // The confirmation is a tui-popup modal.
+        app.confirm_leave_cancel = Some(app.leaves[0].clone());
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            assert!(s.contains("cancel leave") && s.contains("Cancel OD for Fri 18 Dec?"), "{s}");
+            assert!(s.contains("y cancel leave") && s.contains("any key keep it") && s.contains("╭"));
+            assert!(footer(&s).contains("cancel leave"));
+        }
+        // Empty / signed-out Recent.
+        app.confirm_leave_cancel = None;
+        app.leaves.clear();
+        app.lv.field = LeaveField::Type;
+        assert!(render(&app, 80, 24).contains("No leaves or ODs yet."));
+        app.ctx = None;
+        assert!(render(&app, 80, 24).contains("Not signed in — press ctrl+l."));
+    }
+
+    #[test]
+    fn leave_view_date_editing_uses_an_input_field() {
+        let mut app = leave_view(LeaveScope::FullDay);
+        app.lv.field = LeaveField::Start;
+        app.editing = Some(crate::app::Editing {
+            target: EditTarget::Leave(LeaveField::Start),
+            input: Input::new("Wed, 30 Dec 20".into()),
+        });
+        for (w, h) in SIZES {
+            let (s, cursor) = render_with_cursor(&app, w, h);
+            assert!(s.contains("Wed, 30 Dec 20") && s.contains("17 Dec 2026 · 2026-12-17"), "{s}");
+            assert!(cursor.is_some());
+            assert!(footer(&s).contains("save"));
+        }
+    }
+
+    /// The Leave view with periods cached for the form's range and three recent leaves.
+    fn leave_view(scope: LeaveScope) -> App {
+        let mut app = populated();
+        app.status.text = "Ready.".into();
+        app.view = View::Leave;
+        app.lv.scope = scope;
+        app.lv.end = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        app.lv.partial = app.lv.end;
+        let periods = DayTimetable::from_output(&crate::leave::tests::uniq_periods_output()).unwrap().periods;
+        app.lv_periods_cache.insert(app.lv.range(), periods);
+        app.lv.selected = vec!["P3".into()];
+        app.leaves = vec![
+            leave_rec("S", "2026-12-18", "Submitted", true),
+            leave_rec("R", "2026-12-08", "Rejected", false),
+            leave_rec("A", "2026-12-01", "Approved", false),
+        ];
+        app.leaves[1].reject_reason = "No proof attached".into();
+        app.leaves[2].leave_type = "Medical Leave".into();
+        app
+    }
+
     /// `cargo test dump_screens -- --ignored --nocapture` prints every view for eyeballing.
     #[test]
     #[ignore]
@@ -2614,6 +3589,33 @@ mod tests {
         app.view = View::Defaults;
         app.defaults_field = DefaultsField::RangeDays;
         println!("── Defaults/range 120x36 ──\n{}", render(&app, 120, 36));
+        let mut od = app_with_od_modal();
+        od.handle_paste("Smart India Hackathon finals at IIT Delhi");
+        for (w, h) in SIZES {
+            println!("── Apply OD {w}x{h} ──\n{}", render(&od, w, h));
+        }
+        od.od = None;
+        println!("── Log selection 80x24 ──\n{}", render(&od, 80, 24));
+        for scope in LeaveScope::ALL {
+            let mut lv = leave_view(scope);
+            lv.handle_paste("Smart India Hackathon finals at IIT Delhi");
+            for (w, h) in SIZES {
+                println!("── Leave {scope:?} {w}x{h} ──\n{}", render(&lv, w, h));
+            }
+        }
+        let mut lv = leave_view(LeaveScope::PeriodWise);
+        lv.lv.field = LeaveField::Periods;
+        lv.lv.cursor = 2;
+        println!("── Leave periods focus 80x24 ──\n{}", render(&lv, 80, 24));
+        lv.lv.field = LeaveField::Recent;
+        lv.lv.recent_idx = 1;
+        println!("── Leave recent focus 80x24 ──\n{}", render(&lv, 80, 24));
+        println!("── Leave recent focus 120x36 ──\n{}", render(&lv, 120, 36));
+        lv.confirm_leave_cancel = Some(lv.leaves[0].clone());
+        println!("── Leave cancel modal 80x24 ──\n{}", render(&lv, 80, 24));
+        lv.confirm_leave_cancel = None;
+        lv.show_help = true;
+        println!("── Leave help 80x24 ──\n{}", render(&lv, 80, 24));
     }
 
     #[test]

@@ -49,7 +49,7 @@ fn value_to_bool(v: &Value) -> bool {
     }
 }
 
-fn de_str<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+pub(crate) fn de_str<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     Ok(value_to_string(&Value::deserialize(d)?))
 }
 
@@ -67,7 +67,7 @@ fn de_u32<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
         .unwrap_or(0))
 }
 
-fn de_bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+pub(crate) fn de_bool<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(value_to_bool(&Value::deserialize(d)?))
 }
 
@@ -164,6 +164,11 @@ pub fn parse_day(s: &str) -> Option<NaiveDate> {
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct Period {
+    /// Period id (`_id`): what `/api/Leave/crtLv` expects in `periods`.
+    #[serde(rename = "_id", default, deserialize_with = "de_str")]
+    pub id: String,
+    #[serde(rename = "SubID", alias = "SubId", default, deserialize_with = "de_str")]
+    pub subject_id: String,
     #[serde(rename = "SubNa", default, deserialize_with = "de_str")]
     pub subject: String,
     #[serde(rename = "CrName", default, deserialize_with = "de_str")]
@@ -235,6 +240,43 @@ impl Period {
     pub fn contains(&self, now: NaiveTime) -> bool {
         matches!((self.start_time(), self.end_time()), (Some(s), Some(e)) if s <= now && now < e)
     }
+
+    /// Start/end for matching: `start`/`end`, `FrTime`/`ToTime`, else a `PerNm` such as
+    /// `11:00 AM - 11:50 AM` (what `getUniqPrds` periods are often named).
+    pub fn slot(&self) -> (Option<NaiveTime>, Option<NaiveTime>) {
+        let named = parse_clock_range(&self.period_name);
+        (
+            self.start_time().or(named.map(|r| r.0)),
+            self.end_time().or(named.map(|r| r.1)),
+        )
+    }
+
+    /// `11:00 – 11:50 AM`, or the period name when no times are known.
+    pub fn slot_label(&self) -> String {
+        match self.slot() {
+            (Some(s), Some(e)) => fmt_range(s, e),
+            (Some(s), None) => fmt_clock(s),
+            _ => self.period_name.clone(),
+        }
+    }
+}
+
+/// `11:00 AM - 11:50 AM`, `9:00–9:50`, `13:00 to 13:50` → both ends.
+pub fn parse_clock_range(s: &str) -> Option<(NaiveTime, NaiveTime)> {
+    let s = s.trim();
+    for sep in [" to ", "–", "—", "-"] {
+        if let Some((a, b)) = s.split_once(sep)
+            && let (Some(a), Some(b)) = (parse_clock(a), parse_clock(b))
+        {
+            return Some((a, b));
+        }
+    }
+    None
+}
+
+/// Hour and minute only, so `11:00:00` and `11:00` compare equal.
+pub fn hm(t: NaiveTime) -> (u32, u32) {
+    (t.hour(), t.minute())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -517,6 +559,11 @@ pub struct AttendanceLogEntry {
     pub leave_type: String,
     #[serde(rename = "LeaveSt", default, deserialize_with = "de_str")]
     pub leave_status: String,
+    /// Period id, when the log carries one (`PerId` / `PeriodId`).
+    #[serde(rename = "PerId", alias = "PeriodId", alias = "PerID", default, deserialize_with = "de_str")]
+    pub period_id: String,
+    #[serde(rename = "PerNm", default, deserialize_with = "de_str")]
+    pub period_name: String,
 }
 
 impl AttendanceLogEntry {
@@ -531,6 +578,25 @@ impl AttendanceLogEntry {
             (Some(s), None) => fmt_clock(s),
             _ => self.fr_time.clone(),
         }
+    }
+
+    /// Start/end of the class this entry records.
+    pub fn slot(&self) -> (Option<NaiveTime>, Option<NaiveTime>) {
+        (parse_clock(&self.fr_time), parse_clock(&self.to_time))
+    }
+
+    /// A leave/OD is attached and wasn't rejected or cancelled.
+    pub fn has_active_leave(&self) -> bool {
+        if self.leave_type.is_empty() && self.leave_status.is_empty() {
+            return false;
+        }
+        let st = self.leave_status.to_ascii_lowercase();
+        !["rej", "cncl", "cancel", "withdr", "declin"].iter().any(|x| st.starts_with(x))
+    }
+
+    /// An absent class with no active leave — the only kind an OD can be applied for.
+    pub fn can_apply_od(&self) -> bool {
+        !self.present && !self.has_active_leave()
     }
 
     /// `Medical · Approved` (empty when no leave is attached).

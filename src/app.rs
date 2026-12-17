@@ -1,8 +1,13 @@
 use crate::academics::{
-    AttendanceLogEntry, AttendanceSummary, DayTimetable, Highlight, LogFilter, SubjectAttendance,
+    AttendanceLogEntry, AttendanceSummary, DayTimetable, Highlight, LogFilter, Period, SubjectAttendance,
+};
+use crate::clipboard;
+use crate::leave::{
+    LeaveApplyPayload, LeaveRecord, LeaveScope, LeaveSpan, LeaveType, MatchHow, Session, build_leave_payload,
+    default_leave_index, match_periods, try_leave_payload,
 };
 use crate::api::{
-    self, CamuClient, GatepassRecord, GatepassType, SessionContext, build_payload, find_new_gatepass_id,
+    self, CamuClient, GatepassRecord, GatepassType, LeaveBook, SessionContext, build_payload, find_new_gatepass_id,
     format_camu_iso, login_or_restore, parse_flexible_date, parse_flexible_time,
 };
 use crate::config::{self, ApplyMode, Config, MAX_RANGE_DAYS};
@@ -30,18 +35,21 @@ pub enum Screen {
 pub enum View {
     Run,
     Passes,
+    Leave,
     Timetable,
     Attendance,
     Defaults,
 }
 
 impl View {
-    pub const ALL: [View; 5] = [View::Run, View::Passes, View::Timetable, View::Attendance, View::Defaults];
+    pub const ALL: [View; 6] =
+        [View::Run, View::Passes, View::Leave, View::Timetable, View::Attendance, View::Defaults];
 
     pub fn title(self) -> &'static str {
         match self {
             View::Run => "Run",
             View::Passes => "Passes",
+            View::Leave => "Leave",
             View::Timetable => "Timetable",
             View::Attendance => "Attendance",
             View::Defaults => "Defaults",
@@ -53,13 +61,14 @@ impl View {
         match self {
             View::Run => "Run",
             View::Passes => "Pass",
+            View::Leave => "Leave",
             View::Timetable => "Time",
             View::Attendance => "Att",
             View::Defaults => "Def",
         }
     }
 
-    /// `1`–`5` / `F1`–`F5`.
+    /// `1`–`6` / `F1`–`F6`.
     pub fn number(self) -> usize {
         self.index() + 1
     }
@@ -116,6 +125,112 @@ pub enum RunField {
 
 impl RunField {
     const ALL: [RunField; 3] = [RunField::Start, RunField::End, RunField::Run];
+}
+
+/// A row of the Leave / OD form (plus the Recent list beside it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaveField {
+    Type,
+    Scope,
+    Start,
+    End,
+    /// Half day: the partial day (`PtAb`).
+    Partial,
+    /// Half day: `AM` / `PM` (`Sson`).
+    Session,
+    /// Period-wise: the period checklist.
+    Periods,
+    Reason,
+    Submit,
+    /// The Recent Leaves & ODs list.
+    Recent,
+}
+
+impl LeaveField {
+    /// The form's rows, top to bottom, for a scope.
+    pub fn form(scope: LeaveScope) -> &'static [LeaveField] {
+        use LeaveField::*;
+        match scope {
+            LeaveScope::FullDay => &[Type, Scope, Start, End, Reason, Submit],
+            LeaveScope::HalfDay => &[Type, Scope, Start, End, Partial, Session, Reason, Submit],
+            LeaveScope::PeriodWise => &[Type, Scope, Start, End, Periods, Reason, Submit],
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LeaveField::Type => "Type",
+            LeaveField::Scope => "Scope",
+            LeaveField::Start => "Start",
+            LeaveField::End => "End",
+            LeaveField::Partial => "Half on",
+            LeaveField::Session => "Session",
+            LeaveField::Periods => "Periods",
+            LeaveField::Reason => "Reason",
+            LeaveField::Submit => "",
+            LeaveField::Recent => "Recent",
+        }
+    }
+
+    pub fn is_date(self) -> bool {
+        matches!(self, LeaveField::Start | LeaveField::End | LeaveField::Partial)
+    }
+}
+
+/// The Leave / OD view's form state.
+#[derive(Debug, Clone)]
+pub struct LeaveForm {
+    pub field: LeaveField,
+    /// Chosen leave type (`None` = the auto-picked OD type).
+    pub type_idx: Option<usize>,
+    pub scope: LeaveScope,
+    pub start: NaiveDate,
+    pub end: NaiveDate,
+    /// Half day's `PtAb`, kept within `start..=end`.
+    pub partial: NaiveDate,
+    pub session: Session,
+    /// Selected period ids (period-wise).
+    pub selected: Vec<String>,
+    /// Highlighted period in the checklist.
+    pub cursor: usize,
+    pub reason: Input,
+    pub submitting: bool,
+    pub error: Option<String>,
+    /// Last date step (debounces period fetches).
+    pub nav_at: Option<Instant>,
+    /// Highlighted row in Recent Leaves & ODs.
+    pub recent_idx: usize,
+    pub cancelling: bool,
+}
+
+impl LeaveForm {
+    pub fn new(today: NaiveDate) -> Self {
+        Self {
+            field: LeaveField::Type,
+            type_idx: None,
+            scope: LeaveScope::FullDay,
+            start: today,
+            end: today,
+            partial: today,
+            session: Session::Am,
+            selected: Vec::new(),
+            cursor: 0,
+            reason: Input::default(),
+            submitting: false,
+            error: None,
+            nav_at: None,
+            recent_idx: 0,
+            cancelling: false,
+        }
+    }
+
+    pub fn range(&self) -> (NaiveDate, NaiveDate) {
+        (self.start, self.end)
+    }
+
+    fn clamp_partial(&mut self) {
+        self.partial = self.partial.clamp(self.start, self.end);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,9 +316,50 @@ pub enum Fetch<'a, T> {
 pub struct AttendanceLogView {
     pub subject: SubjectAttendance,
     pub filter: LogFilter,
+    /// First visible row (kept so `selected` stays on screen).
     pub scroll: usize,
+    /// Highlighted row among the filtered entries.
+    pub selected: usize,
     pub loading: bool,
     pub error: Option<String>,
+}
+
+impl AttendanceLogView {
+    pub fn new(subject: SubjectAttendance) -> Self {
+        Self { subject, filter: LogFilter::default(), scroll: 0, selected: 0, loading: false, error: None }
+    }
+}
+
+/// Which part of the Apply OD modal takes keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OdFocus {
+    Reason,
+    Periods,
+}
+
+/// The Apply OD modal for one absent class.
+#[derive(Debug, Clone)]
+pub struct OdForm {
+    pub subj_id: String,
+    pub subject: String,
+    pub entry: AttendanceLogEntry,
+    pub date: NaiveDate,
+    /// Indices into the day's periods that will be sent (sorted).
+    pub selected: Vec<usize>,
+    pub cursor: usize,
+    /// How the class was matched to a period (`None` until the periods load).
+    pub matched: Option<MatchHow>,
+    /// Chosen leave type (`None` = the auto-picked OD type).
+    pub leave_idx: Option<usize>,
+    pub focus: OdFocus,
+    pub reason: Input,
+    pub submitting: bool,
+    pub error: Option<String>,
+}
+
+/// `Tue, 15 Dec 2026`.
+pub fn date_words(d: NaiveDate) -> String {
+    d.format("%a, %d %b %Y").to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +367,8 @@ pub enum EditTarget {
     StartDate,
     EndDate,
     Setting(DefaultsField),
+    /// A date on the Leave / OD form (Start, End or the half day).
+    Leave(LeaveField),
 }
 
 /// An inline text edit (dates, reason, range) backed by a cursor-aware `tui-input` field.
@@ -223,6 +381,25 @@ pub struct Editing {
 /// Feeds a key to a `tui-input` field: ←/→, Home/End, ⌫/Del, ctrl+u/w/a/e/k, typing.
 fn edit_input(input: &mut Input, key: KeyEvent) {
     input.handle_event(&Event::Key(key));
+}
+
+/// Pasted text as one line: line breaks (`\r\n`, `\n`, `\r`) become a single space,
+/// other control characters are dropped, and trailing breaks vanish.
+pub fn normalize_paste(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for c in text.chars() {
+        if c == '\n' || c == '\r' || c == '\t' {
+            pending_space = true;
+        } else if !c.is_control() {
+            if pending_space && !out.is_empty() && !out.ends_with(' ') && c != ' ' {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Inserts pasted text at the cursor.
@@ -410,11 +587,12 @@ pub enum WorkerEvent {
         client: CamuClient,
         ctx: SessionContext,
         types: Vec<GatepassType>,
-        passes: Vec<GatepassRecord>,
+        book: LeaveBook,
         email: Option<String>,
     },
     LoginErr(String),
-    PassesLoaded(Result<Vec<GatepassRecord>, String>),
+    /// `getAllleave/`: gate passes and leaves.
+    RecordsLoaded(Result<LeaveBook, String>),
     BatchLog {
         done: usize,
         total: usize,
@@ -425,11 +603,11 @@ pub enum WorkerEvent {
         approved: usize,
         skipped: usize,
         failed: usize,
-        refreshed_passes: Option<Vec<GatepassRecord>>,
+        refreshed: Option<LeaveBook>,
     },
     ActionDone {
         entry: LogEntry,
-        refreshed_passes: Option<Vec<GatepassRecord>>,
+        refreshed: Option<LeaveBook>,
     },
     CronUpdated {
         status: CronStatus,
@@ -444,6 +622,34 @@ pub enum WorkerEvent {
     AttendanceLogLoaded {
         subj_id: String,
         result: Result<Vec<AttendanceLogEntry>, String>,
+    },
+    LeaveTypesLoaded(Result<Vec<LeaveType>, String>),
+    OdPeriodsLoaded {
+        date: NaiveDate,
+        result: Result<Vec<Period>, String>,
+    },
+    OdApplied {
+        subj_id: String,
+        date: NaiveDate,
+        leave: String,
+        result: Result<String, String>,
+    },
+    /// Periods for the Leave form's date range.
+    LeavePeriodsLoaded {
+        range: (NaiveDate, NaiveDate),
+        result: Result<Vec<Period>, String>,
+    },
+    /// The Leave form's `crtLv` finished (`refreshed` = `getAllleave/` after a success).
+    LeaveApplied {
+        leave: String,
+        when: String,
+        result: Result<String, String>,
+        refreshed: Option<LeaveBook>,
+    },
+    LeaveCancelled {
+        what: String,
+        result: Result<(), String>,
+        refreshed: Option<LeaveBook>,
     },
 }
 
@@ -537,6 +743,26 @@ pub struct App {
     pub att_log_cache: HashMap<String, Vec<AttendanceLogEntry>>,
     /// Log rows that fit on screen (written by the renderer).
     pub att_log_capacity: Cell<usize>,
+
+    // Period-wise OD
+    pub od: Option<OdForm>,
+    pub leave_types: Option<Vec<LeaveType>>,
+    pub leave_types_loading: bool,
+    pub leave_types_error: Option<String>,
+    pub od_periods_cache: HashMap<NaiveDate, Vec<Period>>,
+    pub od_periods_inflight: HashSet<NaiveDate>,
+    pub od_periods_errors: HashMap<NaiveDate, String>,
+
+    // Leave / OD view
+    pub lv: LeaveForm,
+    /// Leaves & ODs from `getAllleave/` (newest first).
+    pub leaves: Vec<LeaveRecord>,
+    pub lv_periods_cache: HashMap<(NaiveDate, NaiveDate), Vec<Period>>,
+    pub lv_periods_inflight: HashSet<(NaiveDate, NaiveDate)>,
+    pub lv_periods_errors: HashMap<(NaiveDate, NaiveDate), String>,
+    pub confirm_leave_cancel: Option<LeaveRecord>,
+    /// Recent rows that fit on screen (written by the renderer).
+    pub lv_recent_capacity: Cell<usize>,
 
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
@@ -638,6 +864,20 @@ impl App {
             att_log: None,
             att_log_cache: HashMap::new(),
             att_log_capacity: Cell::new(usize::MAX),
+            od: None,
+            leave_types: None,
+            leave_types_loading: false,
+            leave_types_error: None,
+            od_periods_cache: HashMap::new(),
+            od_periods_inflight: HashSet::new(),
+            od_periods_errors: HashMap::new(),
+            lv: LeaveForm::new(init.today),
+            leaves: Vec::new(),
+            lv_periods_cache: HashMap::new(),
+            lv_periods_inflight: HashSet::new(),
+            lv_periods_errors: HashMap::new(),
+            confirm_leave_cancel: None,
+            lv_recent_capacity: Cell::new(usize::MAX),
             tx,
             rx,
         };
@@ -751,9 +991,26 @@ impl App {
         }
     }
 
+    fn set_leaves(&mut self, mut leaves: Vec<LeaveRecord>) {
+        leaves.sort_by(|a, b| b.start_date().cmp(&a.start_date()).then_with(|| b.start.cmp(&a.start)));
+        self.leaves = leaves;
+        if self.lv.recent_idx >= self.leaves.len() {
+            self.lv.recent_idx = self.leaves.len().saturating_sub(1);
+        }
+        if self.leaves.is_empty() && self.lv.field == LeaveField::Recent {
+            self.lv.field = LeaveField::Submit;
+        }
+    }
+
+    fn set_book(&mut self, book: LeaveBook) {
+        self.set_passes(book.passes);
+        self.set_leaves(book.leaves);
+    }
+
     fn switch_view(&mut self, view: View) {
         self.view = view;
         self.confirm_cancel = None;
+        self.confirm_leave_cancel = None;
         match view {
             // Refresh crontab state when opening Defaults (skipped in unit tests: no `crontab` calls).
             View::Defaults if cfg!(not(test)) => {
@@ -765,6 +1022,10 @@ impl App {
                 self.request_timetable(false);
             }
             View::Attendance if self.att.is_none() && self.att_error.is_none() => self.request_attendance(),
+            View::Leave => {
+                self.lv.nav_at = None;
+                self.request_leave_types(false);
+            }
             _ => {}
         }
     }
@@ -788,6 +1049,18 @@ impl App {
         self.att_log = None;
         self.att_log_cache.clear();
         self.att_idx = 0;
+        self.od = None;
+        self.leave_types = None;
+        self.leave_types_loading = false;
+        self.leave_types_error = None;
+        self.od_periods_cache.clear();
+        self.od_periods_inflight.clear();
+        self.od_periods_errors.clear();
+        self.lv_periods_cache.clear();
+        self.lv_periods_inflight.clear();
+        self.lv_periods_errors.clear();
+        self.lv.type_idx = None;
+        self.lv.selected.clear();
     }
 
     // ───────────────────────────── events ─────────────────────────────
@@ -806,6 +1079,13 @@ impl App {
         {
             self.request_timetable(false);
         }
+        if self.view == View::Leave
+            && self.screen == Screen::Main
+            && self.lv.scope == LeaveScope::PeriodWise
+            && self.lv.nav_at.is_none_or(|t| t.elapsed().as_millis() >= TIMETABLE_DEBOUNCE_MS)
+        {
+            self.request_lv_periods(false);
+        }
     }
 
     fn handle_worker_event(&mut self, ev: WorkerEvent) {
@@ -814,10 +1094,11 @@ impl App {
                 client,
                 ctx,
                 types,
-                passes,
+                book,
                 email,
             } => {
                 self.busy = false;
+                let passes = &book.passes;
                 self.login_error = None;
                 if let Some(e) = email {
                     self.email = Input::new(e);
@@ -836,7 +1117,7 @@ impl App {
                 self.ctx = Some(ctx);
                 self.clear_academics();
                 self.pass_types = types;
-                self.set_passes(passes);
+                self.set_book(book);
                 self.screen = Screen::Main;
                 self.cookie.reset();
                 let base = self.base_url.value().trim().trim_end_matches('/').to_string();
@@ -845,7 +1126,7 @@ impl App {
                     self.persist_config("portal URL");
                 }
                 self.set_status(Tone::Success, msg);
-                if matches!(self.view, View::Timetable | View::Attendance) {
+                if matches!(self.view, View::Timetable | View::Attendance | View::Leave) {
                     self.switch_view(self.view);
                 }
             }
@@ -859,13 +1140,13 @@ impl App {
                 }
                 self.set_status(Tone::Error, "Sign-in failed.");
             }
-            WorkerEvent::PassesLoaded(res) => {
+            WorkerEvent::RecordsLoaded(res) => {
                 self.busy = false;
                 match res {
-                    Ok(passes) => {
-                        let n = passes.len();
-                        self.set_passes(passes);
-                        self.set_status(Tone::Success, format!("Refreshed · {n} passes."));
+                    Ok(book) => {
+                        let (n, l) = (book.passes.len(), book.leaves.len());
+                        self.set_book(book);
+                        self.set_status(Tone::Success, format!("Refreshed · {n} passes · {l} leaves."));
                     }
                     Err(e) => self.set_status(Tone::Error, format!("Refresh failed: {e}")),
                 }
@@ -880,11 +1161,11 @@ impl App {
                 approved,
                 skipped,
                 failed,
-                refreshed_passes,
+                refreshed,
             } => {
                 self.busy = false;
-                if let Some(p) = refreshed_passes {
-                    self.set_passes(p);
+                if let Some(b) = refreshed {
+                    self.set_book(b);
                 }
                 let summary =
                     format!("Done · {created} created · {approved} approved · {skipped} skipped · {failed} failed");
@@ -894,13 +1175,10 @@ impl App {
                 ));
                 self.set_status(if failed == 0 { Tone::Success } else { Tone::Warn }, summary);
             }
-            WorkerEvent::ActionDone {
-                entry,
-                refreshed_passes,
-            } => {
+            WorkerEvent::ActionDone { entry, refreshed } => {
                 self.busy = false;
-                if let Some(p) = refreshed_passes {
-                    self.set_passes(p);
+                if let Some(b) = refreshed {
+                    self.set_book(b);
                 }
                 let tone = if entry.kind == LogKind::Error { Tone::Error } else { Tone::Success };
                 self.toast(tone, entry.text.clone());
@@ -970,6 +1248,7 @@ impl App {
                             log.loading = false;
                             log.error = None;
                         }
+                        self.clamp_log_selection();
                     }
                     Err(e) => {
                         if let Some(log) = open {
@@ -979,13 +1258,149 @@ impl App {
                     }
                 }
             }
+            WorkerEvent::LeaveTypesLoaded(res) => {
+                self.leave_types_loading = false;
+                match res {
+                    Ok(types) => {
+                        self.leave_types_error = None;
+                        // Keep the Leave form's pick if the new list has the same type.
+                        let picked = self.lv.type_idx.map(|_| self.lv_leave());
+                        self.leave_types = Some(types);
+                        self.lv.type_idx = picked.and_then(|t| t.find_in(&self.leave_choices()));
+                        // A pick made against the placeholder list would point at the wrong type.
+                        if let Some(form) = self.od.as_mut() {
+                            form.leave_idx = None;
+                        }
+                    }
+                    Err(e) => self.leave_types_error = Some(e),
+                }
+            }
+            WorkerEvent::OdPeriodsLoaded { date, result } => {
+                self.od_periods_inflight.remove(&date);
+                match result {
+                    Ok(periods) => {
+                        self.od_periods_errors.remove(&date);
+                        self.od_periods_cache.insert(date, periods);
+                        self.apply_od_match();
+                    }
+                    Err(e) => {
+                        self.od_periods_errors.insert(date, e);
+                    }
+                }
+            }
+            WorkerEvent::OdApplied { subj_id, date, leave, result } => {
+                let open = self.od.as_mut().filter(|f| f.date == date && f.subj_id == subj_id);
+                match result {
+                    Ok(_) => {
+                        if open.is_some() {
+                            self.od = None;
+                        }
+                        let msg = format!("{leave} applied for {}", date_words(date));
+                        self.toast(Tone::Success, msg.clone());
+                        self.set_status(Tone::Success, format!("{msg} · refreshing the log…"));
+                        if self.att_log.as_ref().is_some_and(|l| l.subject.id == subj_id) {
+                            self.request_attendance_log(true);
+                        } else {
+                            self.att_log_cache.remove(&subj_id);
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(form) = open {
+                            form.submitting = false;
+                            form.error = Some(e.clone());
+                        }
+                        self.toast(Tone::Error, format!("{leave} not applied: {e}"));
+                        self.set_status(Tone::Error, format!("{leave} not applied: {e}"));
+                    }
+                }
+            }
+            WorkerEvent::LeavePeriodsLoaded { range, result } => {
+                self.lv_periods_inflight.remove(&range);
+                match result {
+                    Ok(periods) => {
+                        self.lv_periods_errors.remove(&range);
+                        self.lv_periods_cache.insert(range, periods);
+                        if range == self.lv.range() {
+                            self.clamp_lv_cursor();
+                        }
+                    }
+                    Err(e) => {
+                        self.lv_periods_errors.insert(range, e);
+                    }
+                }
+            }
+            WorkerEvent::LeaveApplied { leave, when, result, refreshed } => {
+                self.lv.submitting = false;
+                match result {
+                    Ok(_) => {
+                        let msg = format!("Applied {leave} for {when}");
+                        self.toast(Tone::Success, msg.clone());
+                        self.set_status(Tone::Success, msg);
+                        self.lv.reason.reset();
+                        self.lv.error = None;
+                        self.lv.selected.clear();
+                        if let Some(b) = refreshed {
+                            self.set_book(b);
+                        }
+                        // The attendance log now has a leave on those classes.
+                        let open = self.att_log.as_ref().map(|l| l.subject.id.clone());
+                        self.att_log_cache.retain(|k, _| Some(k) == open.as_ref());
+                        if open.is_some() {
+                            self.request_attendance_log(true);
+                        }
+                    }
+                    Err(e) => {
+                        self.lv.error = Some(e.clone());
+                        self.toast(Tone::Error, format!("{leave} not applied: {e}"));
+                        self.set_status(Tone::Error, format!("{leave} not applied: {e}"));
+                    }
+                }
+            }
+            WorkerEvent::LeaveCancelled { what, result, refreshed } => {
+                self.lv.cancelling = false;
+                if let Some(b) = refreshed {
+                    self.set_book(b);
+                }
+                match result {
+                    Ok(()) => {
+                        let msg = format!("Cancelled {what}");
+                        self.toast(Tone::Success, msg.clone());
+                        self.set_status(Tone::Success, msg);
+                    }
+                    Err(e) => {
+                        self.toast(Tone::Error, format!("Cancel failed: {e}"));
+                        self.set_status(Tone::Error, format!("Couldn't cancel {what}: {e}"));
+                    }
+                }
+            }
         }
     }
 
     pub fn handle_paste(&mut self, text: &str) {
-        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        let clean = normalize_paste(text);
+        if let Some(form) = self.od.as_mut() {
+            if !form.submitting {
+                form.focus = OdFocus::Reason;
+                form.error = None;
+                insert_str(&mut form.reason, &clean);
+            }
+            return;
+        }
         if let Some(edit) = self.editing.as_mut() {
             insert_str(&mut edit.input, &clean);
+            return;
+        }
+        // On the Leave view a paste always lands in Reason.
+        if self.screen == Screen::Main
+            && self.view == View::Leave
+            && self.confirm_leave_cancel.is_none()
+            && self.confirm_cancel.is_none()
+        {
+            if !self.lv.submitting {
+                self.lv.field = LeaveField::Reason;
+                self.lv.error = None;
+                insert_str(&mut self.lv.reason, &clean);
+            }
             return;
         }
         if self.screen == Screen::Login
@@ -1005,9 +1420,65 @@ impl App {
             self.show_help = false;
             return;
         }
+        // ctrl+v pastes the system clipboard into the focused field (for terminals that don't
+        // turn it into a bracketed paste); ctrl+y copies the field's text.
+        if ctrl && self.focused_input().is_some() {
+            match key.code {
+                KeyCode::Char('v') => return self.paste_from_clipboard(),
+                KeyCode::Char('y') => return self.copy_to_clipboard(),
+                _ => {}
+            }
+        }
         match self.screen {
             Screen::Login => self.handle_login_key(key),
             Screen::Main => self.handle_main_key(key),
+        }
+    }
+
+    /// The text field that has focus, and whether it holds a secret.
+    fn focused_input(&self) -> Option<(&Input, bool)> {
+        if self.screen == Screen::Login {
+            return match self.login_field {
+                LoginField::BaseUrl => Some((&self.base_url, false)),
+                LoginField::Email => Some((&self.email, false)),
+                LoginField::Password => Some((&self.password, true)),
+                LoginField::Cookie => Some((&self.cookie, true)),
+                LoginField::Remember | LoginField::Submit => None,
+            };
+        }
+        if let Some(form) = &self.od {
+            return Some((&form.reason, false));
+        }
+        if let Some(e) = &self.editing {
+            return Some((&e.input, false));
+        }
+        (self.view == View::Leave && self.lv.field == LeaveField::Reason && self.confirm_leave_cancel.is_none())
+            .then_some((&self.lv.reason, false))
+    }
+
+    fn paste_from_clipboard(&mut self) {
+        match clipboard::paste() {
+            Ok(text) => self.handle_paste(&text),
+            Err(e) => self.toast(Tone::Warn, e),
+        }
+    }
+
+    fn copy_to_clipboard(&mut self) {
+        let Some((input, secret)) = self.focused_input() else {
+            return;
+        };
+        if secret {
+            self.toast(Tone::Warn, "Secrets are never copied.");
+            return;
+        }
+        let text = input.value().to_string();
+        if text.trim().is_empty() {
+            self.toast(Tone::Info, "Nothing to copy.");
+            return;
+        }
+        match clipboard::copy(&text) {
+            Ok(()) => self.toast(Tone::Success, "Copied to clipboard"),
+            Err(e) => self.toast(Tone::Warn, e),
         }
     }
 
@@ -1085,6 +1556,16 @@ impl App {
     fn handle_main_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
+        if let Some(rec) = self.confirm_leave_cancel.clone() {
+            self.confirm_leave_cancel = None;
+            if matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                self.start_leave_cancel(rec);
+            } else {
+                self.set_status(Tone::Info, "Kept the leave.");
+            }
+            return;
+        }
+
         if let Some(rec) = self.confirm_cancel.clone() {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -1104,6 +1585,11 @@ impl App {
             return;
         }
 
+        if self.od.is_some() {
+            self.handle_od_key(key);
+            return;
+        }
+
         if ctrl {
             match key.code {
                 KeyCode::Char('l') if !self.busy => {
@@ -1112,12 +1598,32 @@ impl App {
                     self.login_field = if self.cookie_mode { LoginField::Cookie } else { LoginField::Email };
                 }
                 KeyCode::Char('r') if !self.busy => self.start_refresh(),
+                KeyCode::Char('s') if self.view == View::Leave => self.submit_leave_form(),
+                KeyCode::Char('v') if self.view == View::Leave => self.paste_from_clipboard(),
                 KeyCode::Char('s') if !self.busy => {
                     self.view = View::Run;
                     self.start_batch_apply();
                 }
+                _ if self.view == View::Leave && self.lv.field == LeaveField::Reason && !self.lv.submitting => {
+                    self.lv.error = None;
+                    edit_input(&mut self.lv.reason, key);
+                }
                 _ => {}
             }
+            return;
+        }
+
+        // The Reason field takes every key except view switching (tab / F-keys).
+        if self.view == View::Leave
+            && self.lv.field == LeaveField::Reason
+            && !matches!(key.code, KeyCode::Tab | KeyCode::BackTab | KeyCode::F(_))
+        {
+            self.handle_leave_reason_key(key);
+            return;
+        }
+        // Esc steps out of the Recent list back to the form.
+        if self.view == View::Leave && self.lv.field == LeaveField::Recent && key.code == KeyCode::Esc {
+            self.lv.field = LeaveField::Submit;
             return;
         }
 
@@ -1166,6 +1672,7 @@ impl App {
         match self.view {
             View::Timetable => return self.handle_timetable_key(key),
             View::Attendance => return self.handle_attendance_key(key),
+            View::Leave => return self.handle_leave_key(key),
             _ => {}
         }
         if self.busy {
@@ -1175,7 +1682,7 @@ impl App {
             View::Run => self.handle_run_key(key),
             View::Passes => self.handle_passes_key(key),
             View::Defaults => self.handle_defaults_key(key),
-            View::Timetable | View::Attendance => {}
+            View::Timetable | View::Attendance | View::Leave => {}
         }
     }
 
@@ -1309,28 +1816,52 @@ impl App {
 
     fn handle_attendance_log_key(&mut self, key: KeyEvent) {
         let visible = self.visible_log().len();
+        let last = visible.saturating_sub(1);
+        let page = self.att_log_capacity.get().clamp(1, 1000);
         let Some(log) = self.att_log.as_mut() else {
             return;
         };
         match key.code {
-            KeyCode::Left | KeyCode::Char('h') => self.att_log = None,
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.att_log = None;
+                return;
+            }
             KeyCode::Char('f') | KeyCode::Tab => {
                 log.filter = log.filter.next();
                 log.scroll = 0;
+                log.selected = 0;
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                let max = visible.saturating_sub(self.att_log_capacity.get().max(1));
-                log.scroll = (log.scroll + 1).min(max);
-            }
-            KeyCode::Up | KeyCode::Char('k') => log.scroll = log.scroll.saturating_sub(1),
-            KeyCode::Home | KeyCode::Char('g') => log.scroll = 0,
-            KeyCode::Char('r') => {
-                let id = log.subject.id.clone();
-                self.att_log_cache.remove(&id);
-                self.request_attendance_log();
-            }
+            KeyCode::Down | KeyCode::Char('j') => log.selected = (log.selected + 1).min(last),
+            KeyCode::Up | KeyCode::Char('k') => log.selected = log.selected.saturating_sub(1),
+            KeyCode::PageDown => log.selected = (log.selected + page).min(last),
+            KeyCode::PageUp => log.selected = log.selected.saturating_sub(page),
+            KeyCode::Home | KeyCode::Char('g') => log.selected = 0,
+            KeyCode::End | KeyCode::Char('G') => log.selected = last,
+            KeyCode::Enter => return self.open_od(),
+            KeyCode::Char('r') => return self.request_attendance_log(true),
             _ => {}
         }
+        self.clamp_log_selection();
+    }
+
+    /// Keeps the log's selected row valid and scrolled into view.
+    fn clamp_log_selection(&mut self) {
+        let visible = self.visible_log().len();
+        let cap = self.att_log_capacity.get().max(1);
+        if let Some(log) = self.att_log.as_mut() {
+            log.selected = log.selected.min(visible.saturating_sub(1));
+            if log.selected < log.scroll {
+                log.scroll = log.selected;
+            } else if log.selected >= log.scroll.saturating_add(cap) {
+                log.scroll = log.selected + 1 - cap;
+            }
+        }
+    }
+
+    /// The highlighted attendance-log row.
+    pub fn selected_log_entry(&self) -> Option<&AttendanceLogEntry> {
+        let log = self.att_log.as_ref()?;
+        self.visible_log().get(log.selected).copied()
     }
 
     /// Load state of the attendance summary.
@@ -1377,22 +1908,17 @@ impl App {
             self.set_status(Tone::Warn, format!("No subject id for {} — can't open its log.", subject.label()));
             return;
         }
-        self.att_log = Some(AttendanceLogView {
-            subject,
-            filter: LogFilter::default(),
-            scroll: 0,
-            loading: false,
-            error: None,
-        });
-        self.request_attendance_log();
+        self.att_log = Some(AttendanceLogView::new(subject));
+        self.request_attendance_log(false);
     }
 
-    fn request_attendance_log(&mut self) {
+    /// Loads the open subject's log; `force` refetches while the cached rows stay on screen.
+    fn request_attendance_log(&mut self, force: bool) {
         let Some(log) = self.att_log.as_mut() else {
             return;
         };
         let id = log.subject.id.clone();
-        if self.att_log_cache.contains_key(&id) || log.loading {
+        if log.loading || (!force && self.att_log_cache.contains_key(&id)) {
             return;
         }
         let (Some(client), Some(ctx)) = (self.client.clone(), self.ctx.clone()) else {
@@ -1421,6 +1947,675 @@ impl App {
     /// All cached entries for the open log (unfiltered).
     pub fn open_log_entries(&self) -> Option<&Vec<AttendanceLogEntry>> {
         self.att_log_cache.get(&self.att_log.as_ref()?.subject.id)
+    }
+
+    // ───────────────────────────── period-wise OD ─────────────────────────────
+
+    /// `↵` on a log row: opens the Apply OD modal for an absent class, or says why not.
+    fn open_od(&mut self) {
+        let Some(entry) = self.selected_log_entry().cloned() else {
+            return;
+        };
+        let Some(log) = self.att_log.as_ref() else {
+            return;
+        };
+        let (subj_id, subject) = (log.subject.id.clone(), log.subject.label().to_string());
+        let when = entry.date().map(date_words).unwrap_or_else(|| entry.for_date.clone());
+        if entry.present {
+            let msg = format!("Marked present on {when} — no OD needed.");
+            self.toast(Tone::Info, msg.clone());
+            self.set_status(Tone::Info, msg);
+            return;
+        }
+        if entry.has_active_leave() {
+            let msg = format!("Already has a leave: {} ({when}).", entry.leave_label());
+            self.toast(Tone::Warn, msg.clone());
+            self.set_status(Tone::Warn, msg);
+            return;
+        }
+        let Some(date) = entry.date() else {
+            self.toast(Tone::Error, "This class has no readable date.");
+            return;
+        };
+        if self.ctx.is_none() {
+            self.toast(Tone::Warn, "Sign in first (ctrl+l).");
+            return;
+        }
+        self.od = Some(OdForm {
+            subj_id,
+            subject,
+            entry,
+            date,
+            selected: Vec::new(),
+            cursor: 0,
+            matched: None,
+            leave_idx: None,
+            focus: OdFocus::Reason,
+            reason: Input::default(),
+            submitting: false,
+            error: None,
+        });
+        // Cached loads are reused; ones that failed earlier are retried.
+        self.request_leave_types(self.leave_types_error.is_some());
+        self.request_od_periods(date, self.od_periods_errors.contains_key(&date));
+        self.apply_od_match();
+        self.set_status(Tone::Info, format!("OD for {when} · type a reason, ↵ applies"));
+    }
+
+    fn request_leave_types(&mut self, force: bool) {
+        if self.leave_types_loading || (!force && (self.leave_types.is_some() || self.leave_types_error.is_some())) {
+            return;
+        }
+        let (Some(client), Some(ctx)) = (self.client.clone(), self.ctx.clone()) else {
+            return;
+        };
+        self.leave_types_loading = true;
+        self.leave_types_error = None;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(WorkerEvent::LeaveTypesLoaded(client.get_leave_types(&ctx)));
+        });
+    }
+
+    fn request_od_periods(&mut self, date: NaiveDate, force: bool) {
+        if self.od_periods_inflight.contains(&date) {
+            return;
+        }
+        if !force && (self.od_periods_cache.contains_key(&date) || self.od_periods_errors.contains_key(&date)) {
+            return;
+        }
+        let (Some(client), Some(ctx)) = (self.client.clone(), self.ctx.clone()) else {
+            return;
+        };
+        self.od_periods_errors.remove(&date);
+        self.od_periods_inflight.insert(date);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(WorkerEvent::OdPeriodsLoaded { date, result: client.get_day_periods(&ctx, date) });
+        });
+    }
+
+    /// Pre-selects the matched period(s) once the open form's day has loaded.
+    fn apply_od_match(&mut self) {
+        let Some(form) = self.od.as_mut() else {
+            return;
+        };
+        if form.matched.is_some() {
+            return;
+        }
+        let Some(periods) = self.od_periods_cache.get(&form.date) else {
+            return;
+        };
+        let (selected, how) = match_periods(periods, &form.entry, &form.subject);
+        form.cursor = selected.first().copied().unwrap_or(0);
+        form.selected = selected;
+        form.matched = Some(how);
+    }
+
+    /// The open form's periods: loading, failed, or ready.
+    pub fn od_periods_state(&self) -> Fetch<'_, Vec<Period>> {
+        let Some(form) = &self.od else {
+            return Fetch::NotSignedIn;
+        };
+        if let Some(p) = self.od_periods_cache.get(&form.date) {
+            return Fetch::Ready(p);
+        }
+        match self.od_periods_errors.get(&form.date) {
+            Some(e) => Fetch::Failed(e),
+            None => Fetch::Loading,
+        }
+    }
+
+    /// Leave types to choose from (OD · Medical Leave · Leave until/unless MyCamu sends some).
+    pub fn leave_choices(&self) -> Vec<LeaveType> {
+        match &self.leave_types {
+            Some(t) if !t.is_empty() => t.clone(),
+            _ => LeaveType::fallback(),
+        }
+    }
+
+    /// The open form's leave type.
+    pub fn od_leave(&self) -> LeaveType {
+        let choices = self.leave_choices();
+        let idx = self.od.as_ref().and_then(|f| f.leave_idx).unwrap_or_else(|| default_leave_index(&choices));
+        choices[idx.min(choices.len() - 1)].clone()
+    }
+
+    fn cycle_leave(&mut self, delta: isize) {
+        let choices = self.leave_choices();
+        let current = self.od.as_ref().and_then(|f| f.leave_idx).unwrap_or_else(|| default_leave_index(&choices));
+        if let Some(form) = self.od.as_mut() {
+            form.leave_idx = Some((current as isize + delta).rem_euclid(choices.len() as isize) as usize);
+        }
+    }
+
+    fn handle_od_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let n = match self.od_periods_state() {
+            Fetch::Ready(p) => p.len(),
+            _ => 0,
+        };
+        let Some(form) = self.od.as_mut() else {
+            return;
+        };
+        if form.submitting {
+            if key.code == KeyCode::Esc {
+                self.od = None;
+                self.set_status(Tone::Info, "Still applying in the background — you'll get a toast.");
+            }
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => {
+                self.od = None;
+                self.set_status(Tone::Info, "Closed without applying.");
+            }
+            KeyCode::Enter => self.submit_od(),
+            KeyCode::Tab => self.cycle_leave(1),
+            KeyCode::BackTab => self.cycle_leave(-1),
+            KeyCode::Char('r') if ctrl => {
+                let date = form.date;
+                let retry_types = self.leave_types_error.is_some();
+                self.request_leave_types(retry_types);
+                self.request_od_periods(date, self.od_periods_errors.contains_key(&date));
+            }
+            _ if form.focus == OdFocus::Periods => match key.code {
+                KeyCode::Up => form.cursor = form.cursor.saturating_sub(1),
+                KeyCode::Down if form.cursor + 1 >= n => form.focus = OdFocus::Reason,
+                KeyCode::Down => form.cursor += 1,
+                KeyCode::Char(' ') if n > 0 => {
+                    let i = form.cursor.min(n - 1);
+                    match form.selected.binary_search(&i) {
+                        Ok(pos) => {
+                            form.selected.remove(pos);
+                        }
+                        Err(pos) => form.selected.insert(pos, i),
+                    }
+                    form.error = None;
+                }
+                KeyCode::Left => self.cycle_leave(-1),
+                KeyCode::Right => self.cycle_leave(1),
+                _ => {
+                    form.focus = OdFocus::Reason;
+                    form.error = None;
+                    edit_input(&mut form.reason, key);
+                }
+            },
+            KeyCode::Up | KeyCode::Down if n > 0 && !ctrl => form.focus = OdFocus::Periods,
+            _ => {
+                form.error = None;
+                edit_input(&mut form.reason, key);
+            }
+        }
+    }
+
+    /// Why the open form can't be submitted yet (`None` = ready).
+    pub fn od_blocker(&self) -> Option<String> {
+        let form = self.od.as_ref()?;
+        match self.od_periods_state() {
+            Fetch::Ready(p) if p.is_empty() => return Some("MyCamu lists no periods for this day.".into()),
+            Fetch::Ready(_) => {}
+            Fetch::Failed(_) => return Some("Couldn't load the periods — ctrl+r retries.".into()),
+            _ => return Some("Still loading the day's periods…".into()),
+        }
+        if form.selected.is_empty() {
+            return Some("Select at least one period (↑↓ then space).".into());
+        }
+        if self.leave_types_loading {
+            return Some("Still loading leave types…".into());
+        }
+        if form.reason.value().trim().is_empty() {
+            return Some("Type or paste a reason first.".into());
+        }
+        None
+    }
+
+    /// The `crtLv` body the open form would send.
+    pub fn od_payload(&self) -> Option<LeaveApplyPayload> {
+        let form = self.od.as_ref()?;
+        let ctx = self.ctx.as_ref()?;
+        let Fetch::Ready(periods) = self.od_periods_state() else {
+            return None;
+        };
+        let ids: Vec<String> = form.selected.iter().filter_map(|&i| periods.get(i)).map(|p| p.id.clone()).collect();
+        Some(build_leave_payload(ctx, &self.od_leave().code, form.date, ids, form.reason.value()))
+    }
+
+    fn submit_od(&mut self) {
+        if let Some(why) = self.od_blocker() {
+            if let Some(form) = self.od.as_mut() {
+                form.error = Some(why.clone());
+            }
+            self.set_status(Tone::Warn, why);
+            return;
+        }
+        let Some(payload) = self.od_payload() else {
+            return;
+        };
+        if payload.periods.iter().any(String::is_empty) {
+            if let Some(form) = self.od.as_mut() {
+                form.error = Some("MyCamu sent a period without an id — can't apply.".into());
+            }
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            if let Some(form) = self.od.as_mut() {
+                form.error = Some("Not connected — sign in again (ctrl+l after esc).".into());
+            }
+            return;
+        };
+        let leave = self.od_leave().short().to_string();
+        let Some(form) = self.od.as_mut() else {
+            return;
+        };
+        form.submitting = true;
+        form.error = None;
+        let (subj_id, date) = (form.subj_id.clone(), form.date);
+        self.set_status(Tone::Info, format!("Applying {leave} for {}…", date_words(date)));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = client.apply_leave(&payload);
+            let _ = tx.send(WorkerEvent::OdApplied { subj_id, date, leave, result });
+        });
+    }
+
+    // ───────────────────────────── leave / OD view ─────────────────────────────
+
+    /// The Leave form's leave type.
+    pub fn lv_leave(&self) -> LeaveType {
+        let choices = self.leave_choices();
+        let idx = self.lv.type_idx.unwrap_or_else(|| default_leave_index(&choices));
+        choices[idx.min(choices.len() - 1)].clone()
+    }
+
+    fn lv_cycle_type(&mut self, delta: isize) {
+        let choices = self.leave_choices();
+        let current = self.lv.type_idx.unwrap_or_else(|| default_leave_index(&choices));
+        self.lv.type_idx = Some((current as isize + delta).rem_euclid(choices.len() as isize) as usize);
+        self.lv.error = None;
+    }
+
+    fn lv_cycle_scope(&mut self, delta: isize) {
+        self.lv.scope = self.lv.scope.cycle(delta);
+        self.lv.error = None;
+        self.lv.clamp_partial();
+        if self.lv.scope == LeaveScope::PeriodWise {
+            self.lv.nav_at = None;
+        }
+    }
+
+    /// Moves `delta` rows through the form (no wrap).
+    fn lv_move_field(&mut self, delta: isize) {
+        let fields = LeaveField::form(self.lv.scope);
+        let idx = fields.iter().position(|&f| f == self.lv.field).unwrap_or(0) as isize;
+        self.lv.field = fields[(idx + delta).clamp(0, fields.len() as isize - 1) as usize];
+    }
+
+    fn lv_to_recent(&mut self) {
+        if self.leaves.is_empty() {
+            self.toast(Tone::Info, "No leaves or ODs yet.");
+            return;
+        }
+        self.lv.recent_idx = self.lv.recent_idx.min(self.leaves.len() - 1);
+        self.lv.field = LeaveField::Recent;
+    }
+
+    /// Steps a date row by `days`; End follows Start (and vice versa), the half day stays inside.
+    fn lv_step_date(&mut self, field: LeaveField, days: i64) {
+        let d = Duration::days(days);
+        let lv = &mut self.lv;
+        match field {
+            LeaveField::Start => {
+                lv.start += d;
+                if lv.start > lv.end {
+                    lv.end = lv.start;
+                }
+            }
+            LeaveField::End => {
+                lv.end += d;
+                if lv.end < lv.start {
+                    lv.start = lv.end;
+                }
+            }
+            LeaveField::Partial => lv.partial += d,
+            _ => return,
+        }
+        lv.clamp_partial();
+        lv.error = None;
+        lv.nav_at = Some(Instant::now());
+        self.clamp_lv_cursor();
+    }
+
+    /// Sets a date typed inline.
+    fn lv_set_date(&mut self, field: LeaveField, d: NaiveDate) -> Result<(), String> {
+        let lv = &mut self.lv;
+        match field {
+            LeaveField::Start => {
+                lv.start = d;
+                lv.end = lv.end.max(d);
+            }
+            LeaveField::End => {
+                lv.end = d;
+                lv.start = lv.start.min(d);
+            }
+            LeaveField::Partial if d < lv.start || d > lv.end => {
+                return Err("Half-day date must be between Start and End.".into());
+            }
+            LeaveField::Partial => lv.partial = d,
+            _ => return Ok(()),
+        }
+        lv.clamp_partial();
+        lv.error = None;
+        lv.nav_at = Some(Instant::now());
+        self.clamp_lv_cursor();
+        Ok(())
+    }
+
+    fn lv_date(&self, field: LeaveField) -> NaiveDate {
+        match field {
+            LeaveField::End => self.lv.end,
+            LeaveField::Partial => self.lv.partial,
+            _ => self.lv.start,
+        }
+    }
+
+    /// Load state of the periods for the form's date range.
+    pub fn lv_periods_state(&self) -> Fetch<'_, Vec<Period>> {
+        let range = self.lv.range();
+        if let Some(p) = self.lv_periods_cache.get(&range) {
+            return Fetch::Ready(p);
+        }
+        if self.ctx.is_none() {
+            return Fetch::NotSignedIn;
+        }
+        if !self.has_program_meta() {
+            return Fetch::NeedsResignIn;
+        }
+        match self.lv_periods_errors.get(&range) {
+            Some(e) => Fetch::Failed(e),
+            None => Fetch::Loading,
+        }
+    }
+
+    fn lv_periods(&self) -> &[Period] {
+        match self.lv_periods_state() {
+            Fetch::Ready(p) => p,
+            _ => &[],
+        }
+    }
+
+    fn clamp_lv_cursor(&mut self) {
+        let n = self.lv_periods().len();
+        self.lv.cursor = self.lv.cursor.min(n.saturating_sub(1));
+    }
+
+    /// Fetches the range's periods unless cached, loading or failed (`force` refetches).
+    pub fn request_lv_periods(&mut self, force: bool) {
+        let range = self.lv.range();
+        if self.lv_periods_inflight.contains(&range) {
+            return;
+        }
+        if !force && (self.lv_periods_cache.contains_key(&range) || self.lv_periods_errors.contains_key(&range)) {
+            return;
+        }
+        let (Some(client), Some(ctx)) = (self.client.clone(), self.ctx.clone()) else {
+            return;
+        };
+        if !ctx.has_program_meta() {
+            return;
+        }
+        self.lv_periods_errors.remove(&range);
+        self.lv_periods_inflight.insert(range);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = client.get_range_periods(&ctx, range.0, range.1);
+            let _ = tx.send(WorkerEvent::LeavePeriodsLoaded { range, result });
+        });
+    }
+
+    /// Selected period ids that exist in the current range's list (list order).
+    pub fn lv_selected_ids(&self) -> Vec<String> {
+        self.lv_periods()
+            .iter()
+            .filter(|p| self.lv.selected.contains(&p.id))
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
+    fn lv_toggle_period(&mut self) {
+        let Some(id) = self.lv_periods().get(self.lv.cursor).map(|p| p.id.clone()) else {
+            return;
+        };
+        match self.lv.selected.iter().position(|x| *x == id) {
+            Some(i) => {
+                self.lv.selected.remove(i);
+            }
+            None => self.lv.selected.push(id),
+        }
+        self.lv.error = None;
+    }
+
+    /// `a`: select every listed period, or clear them when all are already selected.
+    fn lv_toggle_all_periods(&mut self) {
+        let ids: Vec<String> = self.lv_periods().iter().map(|p| p.id.clone()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        if ids.iter().all(|id| self.lv.selected.contains(id)) {
+            self.lv.selected.retain(|id| !ids.contains(id));
+        } else {
+            for id in ids {
+                if !self.lv.selected.contains(&id) {
+                    self.lv.selected.push(id);
+                }
+            }
+        }
+        self.lv.error = None;
+    }
+
+    fn handle_leave_reason_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter => self.lv.field = LeaveField::Submit,
+            KeyCode::Up => self.lv_move_field(-1),
+            KeyCode::Down => self.lv_move_field(1),
+            _ if self.lv.submitting => {}
+            _ => {
+                self.lv.error = None;
+                edit_input(&mut self.lv.reason, key);
+            }
+        }
+    }
+
+    fn handle_leave_key(&mut self, key: KeyEvent) {
+        if self.lv.field == LeaveField::Recent {
+            return self.handle_leave_recent_key(key);
+        }
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let field = self.lv.field;
+        let n = self.lv_periods().len();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') if field == LeaveField::Periods && self.lv.cursor > 0 => {
+                self.lv.cursor -= 1;
+            }
+            KeyCode::Down | KeyCode::Char('j') if field == LeaveField::Periods && self.lv.cursor + 1 < n => {
+                self.lv.cursor += 1;
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.lv_move_field(-1),
+            KeyCode::Down | KeyCode::Char('j') if field == LeaveField::Submit => self.lv_to_recent(),
+            KeyCode::Down | KeyCode::Char('j') => self.lv_move_field(1),
+            KeyCode::Char('l') => self.lv_to_recent(),
+            KeyCode::Left | KeyCode::Right => {
+                let dir: i64 = if key.code == KeyCode::Left { -1 } else { 1 };
+                match field {
+                    LeaveField::Type => self.lv_cycle_type(dir as isize),
+                    LeaveField::Scope => self.lv_cycle_scope(dir as isize),
+                    LeaveField::Session => self.lv.session = self.lv.session.toggle(),
+                    f if f.is_date() => self.lv_step_date(f, if shift { dir * 7 } else { dir }),
+                    _ => {}
+                }
+            }
+            KeyCode::Char('[') | KeyCode::PageUp if field.is_date() => self.lv_step_date(field, -7),
+            KeyCode::Char(']') | KeyCode::PageDown if field.is_date() => self.lv_step_date(field, 7),
+            KeyCode::Char(' ') => match field {
+                LeaveField::Type => self.lv_cycle_type(1),
+                LeaveField::Scope => self.lv_cycle_scope(1),
+                LeaveField::Session => self.lv.session = self.lv.session.toggle(),
+                LeaveField::Periods => self.lv_toggle_period(),
+                LeaveField::Submit => self.submit_leave_form(),
+                _ => {}
+            },
+            KeyCode::Enter if field == LeaveField::Submit => self.submit_leave_form(),
+            KeyCode::Enter => self.lv_move_field(1),
+            KeyCode::Char('e') | KeyCode::Backspace if field.is_date() => {
+                let mut input = Input::new(self.lv_date(field).format("%-d %b %Y").to_string());
+                if key.code == KeyCode::Backspace {
+                    input.handle(InputRequest::DeletePrevChar);
+                }
+                self.editing = Some(Editing { target: EditTarget::Leave(field), input });
+            }
+            KeyCode::Char('a') if self.lv.scope == LeaveScope::PeriodWise => self.lv_toggle_all_periods(),
+            KeyCode::Char('a') if field == LeaveField::Session => self.lv.session = Session::Am,
+            KeyCode::Char('p') if field == LeaveField::Session => self.lv.session = Session::Pm,
+            KeyCode::Char('t') => {
+                let today = self.now().date();
+                let _ = self.lv_set_date(LeaveField::Start, today);
+                let _ = self.lv_set_date(LeaveField::End, today);
+                self.lv.partial = today;
+            }
+            KeyCode::Char('r') => self.lv_refresh(),
+            _ => {}
+        }
+    }
+
+    fn handle_leave_recent_key(&mut self, key: KeyEvent) {
+        let last = self.leaves.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') if self.lv.recent_idx == 0 => self.lv.field = LeaveField::Submit,
+            KeyCode::Up | KeyCode::Char('k') => self.lv.recent_idx -= 1,
+            KeyCode::Down | KeyCode::Char('j') => self.lv.recent_idx = (self.lv.recent_idx + 1).min(last),
+            KeyCode::Home | KeyCode::Char('g') => self.lv.recent_idx = 0,
+            KeyCode::End | KeyCode::Char('G') => self.lv.recent_idx = last,
+            KeyCode::Char('c') => self.lv_ask_cancel(),
+            KeyCode::Char('l') | KeyCode::Char('h') | KeyCode::Left => self.lv.field = LeaveField::Submit,
+            KeyCode::Char('r') => self.lv_refresh(),
+            _ => {}
+        }
+    }
+
+    /// `r`: reload `getAllleave/`, and retry leave types / periods that failed.
+    fn lv_refresh(&mut self) {
+        if !self.busy {
+            self.start_refresh();
+        }
+        self.request_leave_types(self.leave_types_error.is_some());
+        if self.lv.scope == LeaveScope::PeriodWise {
+            let failed = self.lv_periods_errors.contains_key(&self.lv.range());
+            self.request_lv_periods(failed);
+        }
+    }
+
+    /// `Thu, 17 Dec 2026` or `Thu, 17 Dec 2026 → Sat, 19 Dec 2026`.
+    pub fn lv_when(&self) -> String {
+        if self.lv.start == self.lv.end {
+            date_words(self.lv.start)
+        } else {
+            format!("{} → {}", date_words(self.lv.start), date_words(self.lv.end))
+        }
+    }
+
+    /// The `crtLv` body the Leave form would send, or why it can't be sent yet.
+    pub fn lv_payload(&self) -> Result<LeaveApplyPayload, String> {
+        let ctx = self.ctx.as_ref().ok_or("Not signed in — press ctrl+l.")?;
+        if self.leave_types_loading {
+            return Err("Still loading leave types…".into());
+        }
+        let span = match self.lv.scope {
+            LeaveScope::FullDay => LeaveSpan::FullDay,
+            LeaveScope::HalfDay => LeaveSpan::HalfDay { date: self.lv.partial, session: self.lv.session },
+            LeaveScope::PeriodWise => match self.lv_periods_state() {
+                Fetch::Ready(p) if p.is_empty() => return Err("MyCamu lists no periods for these dates.".into()),
+                Fetch::Ready(_) => LeaveSpan::Periods(self.lv_selected_ids()),
+                Fetch::Failed(_) => return Err("Couldn't load the periods — r retries.".into()),
+                Fetch::NeedsResignIn => return Err("Sign in again (ctrl+l) to load periods.".into()),
+                _ => return Err("Still loading the periods…".into()),
+            },
+        };
+        try_leave_payload(ctx, &self.lv_leave().code, self.lv.start, self.lv.end, &span, self.lv.reason.value())
+    }
+
+    /// `↵` on Apply / `ctrl+s`: validates, then sends `crtLv` in the background.
+    fn submit_leave_form(&mut self) {
+        if self.lv.submitting {
+            return;
+        }
+        let payload = match self.lv_payload() {
+            Ok(p) => p,
+            Err(e) => {
+                self.lv.error = Some(e.clone());
+                self.set_status(Tone::Warn, e);
+                return;
+            }
+        };
+        let (Some(client), Some(ctx)) = (self.client.clone(), self.ctx.clone()) else {
+            self.lv.error = Some("Not connected — sign in again (ctrl+l).".into());
+            return;
+        };
+        let leave = self.lv_leave().short().to_string();
+        let when = self.lv_when();
+        self.lv.submitting = true;
+        self.lv.error = None;
+        self.set_status(Tone::Info, format!("Applying {leave} for {when}…"));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = client.apply_leave(&payload);
+            let refreshed = result.is_ok().then(|| client.list_leave_book(&ctx.stu_id).ok()).flatten();
+            let _ = tx.send(WorkerEvent::LeaveApplied { leave, when, result, refreshed });
+        });
+    }
+
+    /// `Medical Leave for Thu 17 Dec`.
+    fn leave_what(rec: &LeaveRecord) -> String {
+        let ty = if rec.leave_type.is_empty() { "leave" } else { rec.leave_type.as_str() };
+        format!("{ty} for {}", rec.range_words())
+    }
+
+    /// `c` in Recent: asks before cancelling an eligible leave, or says why it can't be.
+    fn lv_ask_cancel(&mut self) {
+        let Some(rec) = self.leaves.get(self.lv.recent_idx).cloned() else {
+            return;
+        };
+        if self.lv.cancelling {
+            self.toast(Tone::Info, "Already cancelling — one moment.");
+            return;
+        }
+        if rec.can_cancel() {
+            self.set_status(Tone::Warn, format!("Cancel {}?  y cancel · any key keeps it", Self::leave_what(&rec)));
+            self.confirm_leave_cancel = Some(rec);
+            return;
+        }
+        let why = match rec.status_kind() {
+            crate::leave::LeaveStatus::Cancelled => "That leave is already cancelled.",
+            crate::leave::LeaveStatus::Approved => "Approved leaves can't be cancelled here.",
+            _ => "MyCamu doesn't allow cancelling this leave.",
+        };
+        self.toast(Tone::Info, why);
+        self.set_status(Tone::Info, why);
+    }
+
+    fn start_leave_cancel(&mut self, rec: LeaveRecord) {
+        let (Some(client), Some(ctx)) = (self.client.clone(), self.ctx.clone()) else {
+            self.set_status(Tone::Warn, "Not signed in — press ctrl+l.");
+            return;
+        };
+        let what = Self::leave_what(&rec);
+        self.lv.cancelling = true;
+        self.set_status(Tone::Info, format!("Cancelling {what}…"));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = client.cancel_leave(&rec);
+            let refreshed = client.list_leave_book(&ctx.stu_id).ok();
+            let _ = tx.send(WorkerEvent::LeaveCancelled { what, result, refreshed });
+        });
     }
 
     fn handle_run_key(&mut self, key: KeyEvent) {
@@ -1741,6 +2936,7 @@ impl App {
                     Ok(())
                 }
             }
+            EditTarget::Leave(field) => parse_flexible_date(&value).and_then(|d| self.lv_set_date(field, d)),
             EditTarget::Setting(_) => Ok(()),
         };
         match result {
@@ -1768,11 +2964,11 @@ impl App {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let ev = match login_or_restore(&base_url, &email, &password) {
-                Ok((client, ctx, types, passes, _)) => WorkerEvent::LoginOk {
+                Ok((client, ctx, types, book, _)) => WorkerEvent::LoginOk {
                     client,
                     ctx,
                     types,
-                    passes,
+                    book,
                     email: None,
                 },
                 Err(err) => WorkerEvent::LoginErr(err),
@@ -1792,11 +2988,11 @@ impl App {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let ev = match api::restore_saved_session(Some(&base_url)) {
-                Ok((client, ctx, types, passes, email)) => WorkerEvent::LoginOk {
+                Ok((client, ctx, types, book, email)) => WorkerEvent::LoginOk {
                     client,
                     ctx,
                     types,
-                    passes,
+                    book,
                     email: Some(email),
                 },
                 Err(e) => WorkerEvent::LoginErr(format!("Saved session could not be restored — please sign in. ({e})")),
@@ -1823,11 +3019,11 @@ impl App {
             let ev = match api::import_session_cookie(&cookie)
                 .and_then(|_| api::restore_saved_session(Some(&base_url)))
             {
-                Ok((client, ctx, types, passes, email)) => WorkerEvent::LoginOk {
+                Ok((client, ctx, types, book, email)) => WorkerEvent::LoginOk {
                     client,
                     ctx,
                     types,
-                    passes,
+                    book,
                     email: Some(email),
                 },
                 Err(e) => WorkerEvent::LoginErr(e),
@@ -1841,10 +3037,10 @@ impl App {
             return;
         };
         self.busy = true;
-        self.set_status(Tone::Info, "Refreshing passes…");
+        self.set_status(Tone::Info, "Refreshing passes & leaves…");
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let _ = tx.send(WorkerEvent::PassesLoaded(client.list_gatepasses(&ctx.stu_id)));
+            let _ = tx.send(WorkerEvent::RecordsLoaded(client.list_leave_book(&ctx.stu_id)));
         });
     }
 
@@ -1910,11 +3106,8 @@ impl App {
                 Ok(_) => LogEntry::new(LogKind::Success, format!("Approved {label}.")),
                 Err(e) => LogEntry::new(LogKind::Error, format!("Approve failed for {label}: {e}")),
             };
-            let refreshed = client.list_gatepasses(&ctx.stu_id).ok();
-            let _ = tx.send(WorkerEvent::ActionDone {
-                entry,
-                refreshed_passes: refreshed,
-            });
+            let refreshed = client.list_leave_book(&ctx.stu_id).ok();
+            let _ = tx.send(WorkerEvent::ActionDone { entry, refreshed });
         });
     }
 
@@ -1952,11 +3145,8 @@ impl App {
             } else {
                 LogEntry::new(LogKind::Error, format!("Approved {ok}, {failed} failed."))
             };
-            let refreshed = client.list_gatepasses(&ctx.stu_id).ok();
-            let _ = tx.send(WorkerEvent::ActionDone {
-                entry,
-                refreshed_passes: refreshed,
-            });
+            let refreshed = client.list_leave_book(&ctx.stu_id).ok();
+            let _ = tx.send(WorkerEvent::ActionDone { entry, refreshed });
         });
     }
 
@@ -1972,11 +3162,8 @@ impl App {
                 Ok(()) => LogEntry::new(LogKind::Success, "Pass cancelled."),
                 Err(e) => LogEntry::new(LogKind::Error, format!("Cancel failed: {e}")),
             };
-            let refreshed = client.list_gatepasses(&ctx.stu_id).ok();
-            let _ = tx.send(WorkerEvent::ActionDone {
-                entry,
-                refreshed_passes: refreshed,
-            });
+            let refreshed = client.list_leave_book(&ctx.stu_id).ok();
+            let _ = tx.send(WorkerEvent::ActionDone { entry, refreshed });
         });
     }
 
@@ -2136,13 +3323,13 @@ fn run_batch(
         }
     }
 
-    let refreshed = client.list_gatepasses(&ctx.stu_id).ok();
+    let refreshed = client.list_leave_book(&ctx.stu_id).ok();
     let _ = tx.send(WorkerEvent::BatchDone {
         created,
         approved,
         skipped,
         failed,
-        refreshed_passes: refreshed,
+        refreshed,
     });
 }
 
@@ -2357,6 +3544,8 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Char('2'));
         assert_eq!(app.view, View::Passes);
         press(&mut app, KeyCode::Tab);
+        assert_eq!(app.view, View::Leave);
+        press(&mut app, KeyCode::Tab);
         assert_eq!(app.view, View::Timetable);
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.view, View::Attendance);
@@ -2366,7 +3555,13 @@ pub(crate) mod tests {
         assert_eq!(app.view, View::Run);
         press(&mut app, KeyCode::BackTab);
         assert_eq!(app.view, View::Defaults);
-        for (n, v) in [('1', View::Run), ('3', View::Timetable), ('4', View::Attendance), ('5', View::Defaults)] {
+        for (n, v) in [
+            ('1', View::Run),
+            ('3', View::Leave),
+            ('4', View::Timetable),
+            ('5', View::Attendance),
+            ('6', View::Defaults),
+        ] {
             press(&mut app, KeyCode::Char(n));
             assert_eq!(app.view, v);
         }
@@ -2375,8 +3570,13 @@ pub(crate) mod tests {
             assert_eq!(app.view, *v);
             assert_eq!(v.number(), n + 1);
         }
+        assert_eq!(View::ALL.len(), 6);
         press(&mut app, KeyCode::Char('9'));
         assert_eq!(app.view, View::Defaults, "unknown number keys are ignored");
+        press(&mut app, KeyCode::F(3));
+        assert_eq!(app.view, View::Leave);
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.view, View::Passes);
         press(&mut app, KeyCode::F(1));
         assert_eq!(app.view, View::Run);
         press(&mut app, KeyCode::Char('?'));
@@ -2391,7 +3591,7 @@ pub(crate) mod tests {
     fn editing_defaults_persists_to_disk() {
         let (mut app, dir) = test_app();
         signed_in(&mut app);
-        press(&mut app, KeyCode::Char('5'));
+        press(&mut app, KeyCode::Char('6'));
         assert_eq!(app.view, View::Defaults);
         // Toggles auto-save
         app.defaults_field = DefaultsField::AutoApprove;
@@ -2525,7 +3725,7 @@ pub(crate) mod tests {
     fn time_selector_keys_step_and_autosave() {
         let (mut app, dir) = test_app();
         signed_in(&mut app);
-        press(&mut app, KeyCode::Char('5'));
+        press(&mut app, KeyCode::Char('6'));
         app.defaults_field = DefaultsField::FromTime;
         let saved = |dir: &PathBuf| crate::config::load_from(dir).0;
 
@@ -2595,7 +3795,7 @@ pub(crate) mod tests {
         assert_eq!(app.timetable_state(), Fetch::NotSignedIn);
         signed_in(&mut app);
         app.tt_cache.insert(thu(), timetable_day());
-        press(&mut app, KeyCode::Char('3'));
+        press(&mut app, KeyCode::Char('4'));
         assert_eq!(app.view, View::Timetable);
         assert!(matches!(app.timetable_state(), Fetch::Ready(d) if d.periods.len() == 4));
         // 9:20 on Thu → Data Structures is running.
@@ -2690,7 +3890,7 @@ pub(crate) mod tests {
     fn attendance_list_and_log_drilldown() {
         let (mut app, _) = test_app();
         signed_in(&mut app);
-        press(&mut app, KeyCode::Char('4'));
+        press(&mut app, KeyCode::Char('5'));
         assert_eq!(app.view, View::Attendance);
         assert_eq!(app.attendance_state(), Fetch::Loading, "no client → stays loading, no network");
         app.handle_worker_event(WorkerEvent::AttendanceLoaded(Ok(attendance())));
@@ -2747,10 +3947,11 @@ pub(crate) mod tests {
             client: CamuClient::new("http://127.0.0.1:9").unwrap(),
             ctx: SessionContext { pr_id: String::new(), ..ctx },
             types: Vec::new(),
-            passes: Vec::new(),
+            book: LeaveBook { passes: Vec::new(), leaves: vec![leave_rec("L1", "2026-12-10", "Approved", false)] },
             email: None,
         });
         assert!(app.tt_cache.is_empty() && app.att.is_none());
+        assert_eq!(app.leaves.len(), 1, "login fills Recent leaves from the same getAllleave/ call");
     }
 
     #[test]
@@ -2806,7 +4007,7 @@ pub(crate) mod tests {
         assert!(app.toast.is_none());
         app.handle_worker_event(WorkerEvent::ActionDone {
             entry: LogEntry::new(LogKind::Success, "Pass cancelled."),
-            refreshed_passes: None,
+            refreshed: None,
         });
         assert_eq!(app.toast.as_ref().map(|t| (t.tone, t.text.as_str())), Some((Tone::Success, "Pass cancelled.")));
         app.handle_worker_event(WorkerEvent::CronUpdated {
@@ -2830,6 +4031,631 @@ pub(crate) mod tests {
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Right);
         assert_eq!(app.toast.as_ref().unwrap().text, "Saved default range");
+    }
+
+    fn dec(d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, d).unwrap()
+    }
+
+    /// Signed in, attendance loaded, the OS log open (Absent filter) with: 15 Dec absent,
+    /// 14 Dec present, 11 Dec absent with an approved medical leave.
+    pub fn app_with_open_log() -> App {
+        let (mut app, _) = test_app();
+        signed_in(&mut app);
+        press(&mut app, KeyCode::Char('5'));
+        app.handle_worker_event(WorkerEvent::AttendanceLoaded(Ok(attendance())));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        let entries = AttendanceLogEntry::list_from_output(&json!({"data": [
+            {"ForDate": "2026-12-15T00:00:00Z", "FrTime": "11:00 AM", "ToTime": "11:50 AM", "present": false},
+            {"ForDate": "2026-12-14T00:00:00Z", "FrTime": "11:00 AM", "ToTime": "11:50 AM", "present": true},
+            {"ForDate": "2026-12-11T00:00:00Z", "FrTime": "11:00 AM", "ToTime": "11:50 AM", "present": false,
+             "LvTy": "Medical", "LeaveSt": "Approved"}
+        ]}))
+        .unwrap();
+        app.handle_worker_event(WorkerEvent::AttendanceLogLoaded { subj_id: "sub-os".into(), result: Ok(entries) });
+        app
+    }
+
+    fn day_periods() -> Vec<Period> {
+        DayTimetable::from_output(&crate::leave::tests::uniq_periods_output()).unwrap().periods
+    }
+
+    fn leave_types() -> Vec<LeaveType> {
+        vec![
+            LeaveType { code: "ML".into(), text: "Medical Leave".into() },
+            LeaveType { code: "OD".into(), text: "On Duty".into() },
+        ]
+    }
+
+    #[test]
+    fn paste_normalizes_line_breaks() {
+        assert_eq!(normalize_paste("Attending\r\nSmart India Hackathon\n\nfinals\n"), "Attending Smart India Hackathon finals");
+        assert_eq!(normalize_paste("a \nb"), "a b", "no double space");
+        assert_eq!(normalize_paste("\ttab\x07bell"), "tabbell");
+        assert_eq!(normalize_paste("plain"), "plain");
+    }
+
+    #[test]
+    fn log_rows_are_selectable_and_scroll_into_view() {
+        let mut app = app_with_open_log();
+        let many: Vec<AttendanceLogEntry> = (1..=20)
+            .map(|d| AttendanceLogEntry { for_date: format!("2026-11-{d:02}"), fr_time: "9:00 AM".into(), ..Default::default() })
+            .collect();
+        app.att_log_cache.insert("sub-os".into(), many);
+        app.att_log_capacity.set(5);
+        for _ in 0..7 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        let log = app.att_log.as_ref().unwrap();
+        assert_eq!((log.selected, log.scroll), (7, 3), "selection stays on screen");
+        press(&mut app, KeyCode::End);
+        assert_eq!(app.att_log.as_ref().unwrap().selected, 19);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.att_log.as_ref().unwrap().selected, 19, "clamped at the bottom");
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.att_log.as_ref().unwrap().selected, 14);
+        press(&mut app, KeyCode::Home);
+        let log = app.att_log.as_ref().unwrap();
+        assert_eq!((log.selected, log.scroll), (0, 0));
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.att_log.as_ref().unwrap().selected, 0);
+        // The filter resets the selection; a shorter reload clamps it.
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Char('f'));
+        assert_eq!(app.att_log.as_ref().unwrap().selected, 0);
+        press(&mut app, KeyCode::Char('f'));
+        press(&mut app, KeyCode::End);
+        app.handle_worker_event(WorkerEvent::AttendanceLogLoaded { subj_id: "sub-os".into(), result: Ok(Vec::new()) });
+        assert_eq!(app.att_log.as_ref().unwrap().selected, 0);
+    }
+
+    #[test]
+    fn enter_on_absent_row_opens_od_modal_with_matched_period() {
+        let mut app = app_with_open_log();
+        assert_eq!(app.visible_log().len(), 2, "absent filter by default");
+        assert!(app.selected_log_entry().unwrap().can_apply_od());
+        press(&mut app, KeyCode::Enter);
+        let form = app.od.as_ref().expect("modal opens");
+        assert_eq!((form.date, form.focus, form.subject.as_str()), (dec(15), OdFocus::Reason, "Operating Systems"));
+        assert_eq!(app.od_periods_state(), Fetch::Loading, "no client → stays loading, no network");
+        assert!(app.od_blocker().unwrap().contains("loading"));
+
+        app.handle_worker_event(WorkerEvent::OdPeriodsLoaded { date: dec(15), result: Ok(day_periods()) });
+        press(&mut app, KeyCode::Tab);
+        app.handle_worker_event(WorkerEvent::LeaveTypesLoaded(Ok(leave_types())));
+        let form = app.od.as_ref().unwrap();
+        assert_eq!(form.leave_idx, None, "a pick from the placeholder list is reset");
+        assert_eq!(form.matched, Some(MatchHow::Time));
+        assert_eq!(form.selected, vec![2], "Period 3 (11:00) pre-selected");
+        assert_eq!(form.cursor, 2);
+        assert_eq!(app.od_leave().code, "OD", "OD auto-picked over Medical");
+
+        // Paste a multi-line reason, then keep typing — digits & q are text, not view keys.
+        app.handle_paste("Smart India Hackathon\r\nfinals at\n\nIIT");
+        for c in " Delhi 4q".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.od.as_ref().unwrap().reason.value(), "Smart India Hackathon finals at IIT Delhi ");
+        assert_eq!(app.view, View::Attendance);
+        assert!(!app.should_quit);
+
+        // Leave type: tab / shift+tab cycle.
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.od_leave().code, "ML");
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.od_leave().code, "OD");
+
+        // ↑ moves into the period list; space toggles; ↓ past the end returns to the reason.
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.od.as_ref().unwrap().focus, OdFocus::Periods);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.od.as_ref().unwrap().selected, vec![2, 3]);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.od_leave().code, "ML", "←/→ change the type in the list");
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.od.as_ref().unwrap().cursor, 4, "last of 5 periods");
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.od.as_ref().unwrap().focus, OdFocus::Reason);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Char('x'));
+        let form = app.od.as_ref().unwrap();
+        assert_eq!(form.focus, OdFocus::Reason, "typing jumps back to the reason");
+        assert!(form.reason.value().ends_with("Delhi x"));
+        press(&mut app, KeyCode::Backspace);
+
+        // The crtLv body.
+        let p = serde_json::to_value(app.od_payload().unwrap()).unwrap();
+        assert_eq!(p["periods"], json!(["P3"]));
+        assert_eq!(p["LvTy"], "OD");
+        assert_eq!((p["FrDt"].as_str(), p["ToDt"].as_str()), (Some("2026-12-15"), Some("2026-12-15")));
+        assert_eq!(p["Rson"], "Smart India Hackathon finals at IIT Delhi");
+        assert_eq!(p["GateOutPass"], false);
+        assert_eq!((p["Type"].as_str(), p["stuId"].as_str()), (Some("parent"), Some("S1")));
+
+        // Esc closes only the modal.
+        press(&mut app, KeyCode::Esc);
+        assert!(app.od.is_none() && app.att_log.is_some() && !app.should_quit);
+        // Reopening reuses the cached periods & leave types.
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.od.as_ref().unwrap().selected, vec![2]);
+        assert_eq!(app.od.as_ref().unwrap().reason.value(), "", "fresh reason");
+    }
+
+    #[test]
+    fn enter_on_present_or_leave_row_is_blocked() {
+        let mut app = app_with_open_log();
+        press(&mut app, KeyCode::Char('f'));
+        assert_eq!(app.att_log.as_ref().unwrap().filter, LogFilter::Present);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.od.is_none());
+        let t = app.toast.as_ref().unwrap();
+        assert!(t.text.contains("present on Mon, 14 Dec 2026") && t.tone == Tone::Info, "{}", t.text);
+
+        press(&mut app, KeyCode::Char('f'));
+        press(&mut app, KeyCode::End);
+        assert_eq!(app.selected_log_entry().unwrap().leave_type, "Medical");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.od.is_none());
+        let t = app.toast.as_ref().unwrap();
+        assert!(t.text.contains("Medical · Approved") && t.tone == Tone::Warn, "{}", t.text);
+        // A rejected leave doesn't block a new one.
+        let e = AttendanceLogEntry { leave_type: "OD".into(), leave_status: "Rejected".into(), ..Default::default() };
+        assert!(e.can_apply_od());
+    }
+
+    #[test]
+    fn od_submit_validates_then_handles_results() {
+        let mut app = app_with_open_log();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Enter);
+        let err = app.od.as_ref().unwrap().error.clone().unwrap();
+        assert!(err.contains("loading"), "{err}");
+
+        app.handle_worker_event(WorkerEvent::OdPeriodsLoaded { date: dec(15), result: Err("HTTP 500".into()) });
+        press(&mut app, KeyCode::Enter);
+        assert!(app.od.as_ref().unwrap().error.as_ref().unwrap().contains("ctrl+r"));
+        app.handle_worker_event(WorkerEvent::OdPeriodsLoaded { date: dec(15), result: Ok(day_periods()) });
+        assert_eq!(app.od.as_ref().unwrap().selected, vec![2]);
+
+        // Unselect the only period.
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.od.as_ref().unwrap().error.as_ref().unwrap().contains("Select at least one period"));
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.od.as_ref().unwrap().error.as_ref().unwrap().contains("reason"));
+        app.handle_paste("   ");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.od.as_ref().unwrap().error.as_ref().unwrap().contains("reason"), "blank reason");
+        app.handle_paste("Inter-college fest");
+        assert!(app.od.as_ref().unwrap().error.is_none(), "editing clears the error");
+        assert_eq!(app.od_blocker(), None);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.od.as_ref().unwrap().error.as_ref().unwrap().contains("Not connected"), "no client in tests");
+
+        // Server rejects → modal stays with the error.
+        app.od.as_mut().unwrap().submitting = true;
+        press(&mut app, KeyCode::Char('z'));
+        assert_eq!(app.od.as_ref().unwrap().reason.value(), "   Inter-college fest", "keys ignored while submitting");
+        app.handle_worker_event(WorkerEvent::OdApplied {
+            subj_id: "sub-os".into(),
+            date: dec(15),
+            leave: "OD".into(),
+            result: Err("Leave already exists (already applied: Period 3)".into()),
+        });
+        let form = app.od.as_ref().unwrap();
+        assert!(!form.submitting && form.error.as_ref().unwrap().contains("already applied"));
+        assert_eq!(app.toast.as_ref().unwrap().tone, Tone::Error);
+
+        // Success → modal closes, toast, log refresh requested.
+        app.handle_worker_event(WorkerEvent::OdApplied {
+            subj_id: "sub-os".into(),
+            date: dec(15),
+            leave: "OD".into(),
+            result: Ok("LV1".into()),
+        });
+        assert!(app.od.is_none() && app.att_log.is_some());
+        let t = app.toast.as_ref().unwrap();
+        assert_eq!((t.tone, t.text.as_str()), (Tone::Success, "OD applied for Tue, 15 Dec 2026"));
+        assert!(app.status.text.contains("refreshing"));
+    }
+
+    #[test]
+    fn ctrl_v_and_ctrl_y_use_the_clipboard() {
+        let mut app = app_with_open_log();
+        press(&mut app, KeyCode::Enter);
+        clipboard::set_fake(Some("Robotics\r\nnationals\n"));
+        press_mod(&mut app, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert_eq!(app.od.as_ref().unwrap().reason.value(), "Robotics nationals");
+        clipboard::set_fake(None);
+        press_mod(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(clipboard::paste().unwrap(), "Robotics nationals");
+        assert_eq!(app.toast.as_ref().unwrap().text, "Copied to clipboard");
+        // ctrl+r inside the modal doesn't refresh passes; ctrl+c still quits.
+        press_mod(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert!(app.od.is_some() && !app.busy);
+        // Without a focused field ctrl+v does nothing.
+        press(&mut app, KeyCode::Esc);
+        clipboard::set_fake(Some("ignored"));
+        press_mod(&mut app, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert!(app.od.is_none());
+        press_mod(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.should_quit);
+
+        // Login: ctrl+v pastes into the email; secrets are never copied out.
+        let (mut login, _) = test_app();
+        clipboard::set_fake(Some(" parent@example.com\n"));
+        press_mod(&mut login, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert_eq!(login.email.value(), "parent@example.com");
+        press(&mut login, KeyCode::Tab);
+        type_str(&mut login, "hunter2");
+        press_mod(&mut login, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(clipboard::paste().unwrap(), " parent@example.com\n", "password not copied");
+        assert!(login.toast.as_ref().unwrap().text.contains("never copied"));
+    }
+
+    // ───────────────────────────── leave / OD view ─────────────────────────────
+
+    pub fn leave_rec(id: &str, start: &str, status: &str, cancel: bool) -> LeaveRecord {
+        serde_json::from_value(json!({
+            "_id": id, "refId": format!("R-{id}"), "LvTy": "OD", "start": format!("{start}T00:00:00.000Z"),
+            "end": format!("{start}T00:00:00.000Z"), "Rson": "Hackathon", "Stus": status,
+            "CancelBool": cancel, "isGatepass": false
+        }))
+        .unwrap()
+    }
+
+    /// Signed in, on the Leave view.
+    pub fn leave_app() -> App {
+        let (mut app, _) = test_app();
+        signed_in(&mut app);
+        press(&mut app, KeyCode::Char('3'));
+        assert_eq!(app.view, View::Leave);
+        app
+    }
+
+    #[test]
+    fn leave_form_offers_od_medical_and_leave_until_types_load() {
+        let mut app = leave_app();
+        let labels: Vec<String> = app.leave_choices().iter().map(|t| t.label().to_string()).collect();
+        assert_eq!(labels, ["OD", "Medical Leave", "Leave"]);
+        assert_eq!(app.lv_leave().code, "OD", "OD is pre-selected");
+        assert_eq!(app.lv.field, LeaveField::Type);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.lv_leave().label(), "Medical Leave");
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.lv_leave().label(), "Leave");
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.lv_leave().code, "OD", "wraps");
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.lv_leave().label(), "Leave");
+        // The institute's list replaces the fallback; the pick follows by label.
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.lv_leave().label(), "Medical Leave");
+        app.handle_worker_event(WorkerEvent::LeaveTypesLoaded(Ok(vec![
+            LeaveType { code: "OD".into(), text: "On Duty".into() },
+            LeaveType { code: "ML".into(), text: "Medical Leave".into() },
+            LeaveType { code: "CL".into(), text: "Casual Leave".into() },
+        ])));
+        assert_eq!(app.lv_leave().code, "ML", "Medical Leave maps to the institute's ML code");
+        // The quick-OD modal sees the same three by default.
+        let (fresh, _) = test_app();
+        assert_eq!(fresh.leave_choices().len(), 3);
+    }
+
+    #[test]
+    fn leave_scope_switching_and_word_dates() {
+        let mut app = leave_app();
+        assert_eq!((app.lv.start, app.lv.end, app.lv.scope), (thu(), thu(), LeaveScope::FullDay));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.lv.field, LeaveField::Scope);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.lv.scope, LeaveScope::HalfDay);
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.lv.scope, LeaveScope::PeriodWise);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.lv.scope, LeaveScope::FullDay, "wraps");
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.lv.scope, LeaveScope::HalfDay);
+        assert_eq!(LeaveField::form(LeaveScope::HalfDay).len(), 8);
+
+        // Start: ±1 / shift ±7; End tracks a later Start; the half day stays inside.
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.lv.field, LeaveField::Start);
+        press(&mut app, KeyCode::Right);
+        assert_eq!((app.lv.start, app.lv.end), (dec(18), dec(18)), "End auto-tracks Start");
+        press_mod(&mut app, KeyCode::Right, KeyModifiers::SHIFT);
+        assert_eq!((app.lv.start, app.lv.end), (dec(25), dec(25)));
+        assert_eq!(app.lv.partial, dec(25), "half day clamped into the range");
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Right);
+        assert_eq!((app.lv.start, app.lv.end), (dec(25), dec(27)));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.lv.field, LeaveField::Partial);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.lv.partial, dec(27), "can't step past End");
+        press(&mut app, KeyCode::Down);
+        assert_eq!((app.lv.field, app.lv.session), (LeaveField::Session, Session::Am));
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.lv.session, Session::Pm);
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.lv.session, Session::Am);
+
+        // `e` types a date in words or numbers; digits don't switch views while editing.
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.lv.field, LeaveField::Start);
+        press(&mut app, KeyCode::Char('e'));
+        assert_eq!(app.editing.as_ref().unwrap().input.value(), "25 Dec 2026");
+        press_mod(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        type_str(&mut app, "Wed, 30 December 2026");
+        assert_eq!(app.view, View::Leave);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.editing.is_none());
+        assert_eq!((app.lv.start, app.lv.end, app.lv.partial), (dec(30), dec(30), dec(30)));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('e'));
+        press_mod(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        type_str(&mut app, "2027-01-02");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.lv.end, NaiveDate::from_ymd_opt(2027, 1, 2).unwrap());
+        // A half day outside the range is refused and keeps editing.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('e'));
+        press_mod(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        type_str(&mut app, "5 Jan 2027");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.editing.is_some() && app.status.tone == Tone::Error);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.editing.is_none() && !app.should_quit);
+        // End before Start pulls Start back; `t` resets to today.
+        app.lv.field = LeaveField::End;
+        for _ in 0..5 {
+            press(&mut app, KeyCode::Left);
+        }
+        assert_eq!((app.lv.start, app.lv.end), (dec(28), dec(28)));
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!((app.lv.start, app.lv.end, app.lv.partial), (thu(), thu(), thu()));
+    }
+
+    #[test]
+    fn leave_reason_takes_typing_paste_and_clipboard() {
+        let mut app = leave_app();
+        // Cmd+V (bracketed paste) lands in Reason from any row.
+        app.handle_paste("Smart India\r\nHackathon\n");
+        assert_eq!(app.lv.field, LeaveField::Reason);
+        assert_eq!(app.lv.reason.value(), "Smart India Hackathon");
+        // Digits, q and space are text here, not view switches or quit.
+        type_str(&mut app, " 2q");
+        assert_eq!(app.lv.reason.value(), "Smart India Hackathon 2q");
+        assert!(app.view == View::Leave && !app.should_quit);
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Delete);
+        assert_eq!(app.lv.reason.value(), "mart India Hackathon 2");
+        press(&mut app, KeyCode::End);
+        press_mod(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        assert_eq!(app.lv.reason.value(), "mart India Hackathon ", "ctrl keys edit the field");
+        press_mod(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        // Ctrl+V reads the clipboard; Ctrl+Y copies.
+        clipboard::set_fake(Some("Robotics\nnationals"));
+        press_mod(&mut app, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert_eq!(app.lv.reason.value(), "Robotics nationals");
+        clipboard::set_fake(None);
+        press_mod(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert_eq!(clipboard::paste().unwrap(), "Robotics nationals");
+        // Ctrl+V from another row also pastes (and focuses Reason).
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.lv.field, LeaveField::Submit, "esc leaves the field");
+        assert!(!app.should_quit);
+        clipboard::set_fake(Some(" at IIT"));
+        press_mod(&mut app, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert_eq!((app.lv.field, app.lv.reason.value()), (LeaveField::Reason, "Robotics nationals at IIT"));
+        // ↑/↓ and ↵ leave the field; tab still switches views.
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.lv.field, LeaveField::Submit);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.lv.field, LeaveField::Reason);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.view, View::Timetable);
+    }
+
+    fn lv_periods(app: &mut App) {
+        app.lv_periods_cache.insert(app.lv.range(), day_periods());
+    }
+
+    #[test]
+    fn leave_submit_validates_and_builds_each_scope() {
+        let mut app = leave_app();
+        // Reason missing.
+        app.lv.field = LeaveField::Submit;
+        press(&mut app, KeyCode::Enter);
+        assert!(app.lv.error.as_ref().unwrap().contains("reason"), "{:?}", app.lv.error);
+        app.handle_paste("Hackathon at IIT");
+        assert!(app.lv.error.is_none(), "editing clears the error");
+
+        // Full day.
+        let p = serde_json::to_value(app.lv_payload().unwrap()).unwrap();
+        assert_eq!(
+            (p["LvTy"].as_str(), p["FrDt"].as_str(), p["ToDt"].as_str(), p["PtAb"].as_str(), p["Sson"].as_str()),
+            (Some("OD"), Some("2026-12-17"), Some("2026-12-17"), Some(""), Some(""))
+        );
+        assert_eq!((p["periods"].clone(), p["GateOutPass"].clone()), (json!([]), json!(false)));
+        assert_eq!((p["Type"].as_str(), p["stuId"].as_str()), (Some("parent"), Some("S1")));
+
+        // Half day: PtAb + Sson.
+        app.lv.scope = LeaveScope::HalfDay;
+        app.lv.end = dec(19);
+        app.lv.partial = dec(19);
+        app.lv.session = Session::Pm;
+        let p = serde_json::to_value(app.lv_payload().unwrap()).unwrap();
+        assert_eq!((p["PtAb"].as_str(), p["Sson"].as_str(), p["ToDt"].as_str()), (Some("2026-12-19"), Some("PM"), Some("2026-12-19")));
+
+        // Period-wise: waits for periods, then needs ≥ 1.
+        app.lv.scope = LeaveScope::PeriodWise;
+        assert!(app.lv_payload().unwrap_err().contains("loading"));
+        app.lv_periods_errors.insert(app.lv.range(), "HTTP 500".into());
+        assert!(app.lv_payload().unwrap_err().contains("r retries"));
+        app.lv_periods_errors.clear();
+        lv_periods(&mut app);
+        assert!(app.lv_payload().unwrap_err().contains("at least one period"));
+        app.lv.field = LeaveField::Periods;
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.lv_selected_ids(), ["P2"]);
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.lv_selected_ids().len(), 5, "a selects all");
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.lv_selected_ids().is_empty(), "a again clears");
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' '));
+        let p = serde_json::to_value(app.lv_payload().unwrap()).unwrap();
+        assert_eq!(p["periods"], json!(["P2", "P3"]));
+        assert_eq!((p["PtAb"].as_str(), p["Sson"].as_str()), (Some(""), Some("")));
+        // ↓ past the last period moves on to Reason.
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Down);
+        }
+        assert_eq!(app.lv.field, LeaveField::Reason);
+
+        // ctrl+s submits from anywhere on the form; no client in tests → "Not connected".
+        press(&mut app, KeyCode::Esc);
+        app.lv.field = LeaveField::Type;
+        press_mod(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert_eq!(app.view, View::Leave, "ctrl+s doesn't jump to Run here");
+        assert!(app.lv.error.as_ref().unwrap().contains("Not connected"));
+        assert!(!app.busy);
+    }
+
+    #[test]
+    fn leave_applied_toasts_clears_reason_and_refreshes_recent() {
+        let mut app = leave_app();
+        app.handle_paste("Hackathon");
+        app.lv.submitting = true;
+        press(&mut app, KeyCode::Char('z'));
+        assert_eq!(app.lv.reason.value(), "Hackathon", "keys ignored while submitting");
+        app.handle_worker_event(WorkerEvent::LeaveApplied {
+            leave: "OD".into(),
+            when: date_words(thu()),
+            result: Err("Cannot apply on a holiday. [DAY_IS_HOLIDAY]".into()),
+            refreshed: None,
+        });
+        assert!(!app.lv.submitting && app.lv.error.as_ref().unwrap().contains("holiday"));
+        assert_eq!(app.lv.reason.value(), "Hackathon", "reason kept to retry");
+        assert_eq!(app.toast.as_ref().unwrap().tone, Tone::Error);
+
+        app.lv.submitting = true;
+        app.handle_worker_event(WorkerEvent::LeaveApplied {
+            leave: "OD".into(),
+            when: date_words(thu()),
+            result: Ok("LV9".into()),
+            refreshed: Some(LeaveBook {
+                passes: vec![record("p1", "2026-12-19T01:00:00Z", "SUB", "SUB")],
+                leaves: vec![leave_rec("L0", "2026-12-01", "Approved", false), leave_rec("LV9", "2026-12-17", "Submitted", true)],
+            }),
+        });
+        let t = app.toast.as_ref().unwrap();
+        assert_eq!((t.tone, t.text.as_str()), (Tone::Success, "Applied OD for Thu, 17 Dec 2026"));
+        assert_eq!(app.lv.reason.value(), "", "reason cleared");
+        assert_eq!(app.leaves[0].id, "LV9", "newest first, straight into Recent");
+        assert_eq!(app.passes.len(), 1, "passes come from the same call");
+    }
+
+    #[test]
+    fn cancelling_a_submitted_leave_asks_first() {
+        let mut app = leave_app();
+        app.set_leaves(vec![
+            leave_rec("A", "2026-12-01", "Approved", true),
+            leave_rec("S", "2026-12-18", "Submitted", true),
+            leave_rec("X", "2026-12-10", "Cancelled", true),
+        ]);
+        assert_eq!(app.leaves.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["S", "X", "A"]);
+        // ↓ past Apply (or l) enters Recent.
+        app.lv.field = LeaveField::Submit;
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.lv.field, LeaveField::Recent);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.confirm_leave_cancel.is_none(), "cancelled leaves can't be cancelled");
+        assert!(app.toast.as_ref().unwrap().text.contains("already cancelled"));
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Char('c'));
+        assert!(app.confirm_leave_cancel.is_none() && app.toast.as_ref().unwrap().text.contains("Approved"));
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!(app.confirm_leave_cancel.as_ref().map(|r| r.id.as_str()), Some("S"));
+        press(&mut app, KeyCode::Char('n'));
+        assert!(app.confirm_leave_cancel.is_none() && !app.lv.cancelling);
+        assert_eq!(app.status.text, "Kept the leave.");
+
+        // y runs GET /api/Leave/changeStus/S/R-S — here against a closed local port.
+        app.client = Some(CamuClient::new("http://127.0.0.1:9").unwrap());
+        press(&mut app, KeyCode::Char('c'));
+        press(&mut app, KeyCode::Char('y'));
+        assert!(app.confirm_leave_cancel.is_none() && app.lv.cancelling);
+        let started = Instant::now();
+        while app.lv.cancelling && started.elapsed().as_secs() < 20 {
+            thread::sleep(std::time::Duration::from_millis(20));
+            app.on_tick();
+        }
+        assert!(!app.lv.cancelling);
+        assert!(app.toast.as_ref().unwrap().text.starts_with("Cancel failed"), "{}", app.toast.as_ref().unwrap().text);
+
+        app.handle_worker_event(WorkerEvent::LeaveCancelled {
+            what: "OD for Fri 18 Dec".into(),
+            result: Ok(()),
+            refreshed: Some(LeaveBook { passes: Vec::new(), leaves: vec![leave_rec("S", "2026-12-18", "Cancelled", false)] }),
+        });
+        assert_eq!(app.toast.as_ref().unwrap().text, "Cancelled OD for Fri 18 Dec");
+        assert_eq!(app.leaves[0].status, "Cancelled");
+        // Up from the first row goes back to Apply; esc too.
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.lv.field, LeaveField::Submit);
+        press(&mut app, KeyCode::Char('l'));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.lv.field == LeaveField::Submit && !app.should_quit);
+    }
+
+    #[test]
+    fn leave_periods_are_debounced_and_cached() {
+        let mut app = leave_app();
+        app.client = Some(CamuClient::new("http://127.0.0.1:9").unwrap());
+        app.lv.field = LeaveField::Scope;
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.lv.scope, LeaveScope::PeriodWise);
+        app.lv.field = LeaveField::Start;
+        // Holding → : no fetch while stepping.
+        for _ in 0..3 {
+            press(&mut app, KeyCode::Right);
+            app.on_tick();
+        }
+        assert!(app.lv_periods_inflight.is_empty(), "debounced");
+        app.lv.nav_at = Some(Instant::now() - std::time::Duration::from_millis(300));
+        app.on_tick();
+        assert_eq!(app.lv_periods_inflight.len(), 1);
+        assert!(app.lv_periods_inflight.contains(&(dec(20), dec(20))));
+        app.on_tick();
+        assert_eq!(app.lv_periods_inflight.len(), 1, "one request per range");
+        // A cached range is reused without a request.
+        app.lv_periods_cache.insert((dec(21), dec(21)), day_periods());
+        press(&mut app, KeyCode::Right);
+        app.lv.nav_at = None;
+        app.on_tick();
+        assert!(matches!(app.lv_periods_state(), Fetch::Ready(p) if p.len() == 5));
+        assert!(!app.lv_periods_inflight.contains(&(dec(21), dec(21))));
     }
 
     #[test]

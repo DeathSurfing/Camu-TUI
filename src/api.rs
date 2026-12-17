@@ -1,4 +1,5 @@
-use crate::academics::{AttendanceLogEntry, AttendanceSummary, DayTimetable, value_to_string};
+use crate::academics::{AttendanceLogEntry, AttendanceSummary, DayTimetable, Period, value_to_string};
+use crate::leave::{self, LeaveApplyPayload, LeaveRecord, LeaveType};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::{Local, NaiveDate, NaiveTime};
 use reqwest::blocking::Client;
@@ -249,6 +250,36 @@ impl GatepassRecord {
             && !self.is_wdn_a
             && (self.prnt_ap == "SUB" || (self.prnt_ap.is_empty() && self.status == "SUB"))
     }
+}
+
+/// Everything `POST /api/Leave/getAllleave/` returns, split by `isGatepass`.
+#[derive(Debug, Clone, Default)]
+pub struct LeaveBook {
+    pub passes: Vec<GatepassRecord>,
+    pub leaves: Vec<LeaveRecord>,
+}
+
+/// `getAllleave/`'s `output` → gate passes (`isGatepass: true`) and leaves / ODs (the rest).
+pub fn parse_leave_book(output: &Value) -> Result<LeaveBook, String> {
+    if let Some(errs) = output.get("errors").filter(|v| !v.is_null()) {
+        return Err(format!("getAllleave failed: {errs}"));
+    }
+    let items = match output.get("data") {
+        Some(Value::Array(a)) => a.clone(),
+        None | Some(Value::Null) => Vec::new(),
+        Some(other) => return Err(format!("Failed parsing leave/gatepass records: unexpected {other}")),
+    };
+    let mut book = LeaveBook::default();
+    for item in items {
+        if item.get("isGatepass").and_then(Value::as_bool).unwrap_or(false) {
+            let rec: GatepassRecord = serde_json::from_value(item)
+                .map_err(|e| format!("Failed parsing leave/gatepass records: {e}"))?;
+            book.passes.push(rec);
+        } else if let Ok(rec) = serde_json::from_value::<LeaveRecord>(item) {
+            book.leaves.push(rec);
+        }
+    }
+    Ok(book)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -593,6 +624,36 @@ impl CamuClient {
         AttendanceLogEntry::list_from_output(&output)
     }
 
+    /// Active student leave types (`STUD_LEAVE_TYPE`: OD, Medical, …).
+    pub fn get_leave_types(&self, ctx: &SessionContext) -> Result<Vec<LeaveType>, String> {
+        let output = self.post_output("/api/rapplication/getAllEnterperises", &leave::leave_types_body(ctx))?;
+        leave::parse_leave_types(&output)
+    }
+
+    /// The day's selectable periods (`getUniqPrds`), each with the `_id` `crtLv` needs.
+    pub fn get_day_periods(&self, ctx: &SessionContext, date: NaiveDate) -> Result<Vec<Period>, String> {
+        self.get_range_periods(ctx, date, date)
+    }
+
+    /// Selectable (unique) periods across `from..=to`.
+    pub fn get_range_periods(&self, ctx: &SessionContext, from: NaiveDate, to: NaiveDate) -> Result<Vec<Period>, String> {
+        let output = self.post_output("/api/Timetable/get", &leave::range_periods_body(ctx, from, to))?;
+        leave::parse_unique_periods(&output)
+    }
+
+    /// Cancels a submitted leave / OD (`GET /api/Leave/changeStus/<_id>/<refId>`).
+    pub fn cancel_leave(&self, rec: &LeaveRecord) -> Result<(), String> {
+        let output = self.get_output(&rec.cancel_path())?;
+        leave::parse_cancel_response(&output)
+    }
+
+    /// Applies a period-wise leave / OD; returns the new leave's id.
+    pub fn apply_leave(&self, payload: &LeaveApplyPayload) -> Result<String, String> {
+        let val = serde_json::to_value(payload).map_err(|e| format!("Serialize error: {e}"))?;
+        let output = self.post_output("/api/Leave/crtLv", &val)?;
+        leave::parse_apply_response(&output)
+    }
+
     pub fn get_student_detail(&self, stu_id: &str) -> Result<Value, String> {
         let output = self.get_output(&format!("/api/getStudentDetailById/{stu_id}"))?;
         if let Some(errs) = output.get("errors").filter(|v| !v.is_null()) {
@@ -616,18 +677,17 @@ impl CamuClient {
         Ok(gtypes.into_iter().filter(|g| !g.is_stu_nvsb).collect())
     }
 
-    pub fn list_gatepasses(&self, stu_id: &str) -> Result<Vec<GatepassRecord>, String> {
+    /// Gate passes and leaves / ODs from one `getAllleave/` call.
+    pub fn list_leave_book(&self, stu_id: &str) -> Result<LeaveBook, String> {
         let output = self.post_output(
             "/api/Leave/getAllleave/",
             &json!({ "StuID": stu_id, "isFrmReact": true }),
         )?;
-        if let Some(errs) = output.get("errors").filter(|v| !v.is_null()) {
-            return Err(format!("getAllleave failed: {errs}"));
-        }
-        let list_val = output.get("data").cloned().unwrap_or_else(|| json!([]));
-        let all: Vec<GatepassRecord> = serde_json::from_value(list_val)
-            .map_err(|e| format!("Failed parsing leave/gatepass records: {e}"))?;
-        Ok(all.into_iter().filter(|r| r.is_gatepass).collect())
+        parse_leave_book(&output)
+    }
+
+    pub fn list_gatepasses(&self, stu_id: &str) -> Result<Vec<GatepassRecord>, String> {
+        self.list_leave_book(stu_id).map(|b| b.passes)
     }
 
     pub fn create_gatepass(&self, payload: &GatepassApplyPayload) -> Result<Value, String> {
@@ -680,8 +740,8 @@ impl CamuClient {
     }
 }
 
-/// Client, student context, pass types, existing passes, and whether the cached cookie was reused.
-pub type LoginResult = (CamuClient, SessionContext, Vec<GatepassType>, Vec<GatepassRecord>, bool);
+/// Client, student context, pass types, existing passes & leaves, and whether the cached cookie was reused.
+pub type LoginResult = (CamuClient, SessionContext, Vec<GatepassType>, LeaveBook, bool);
 
 /// Reuses a cached session cookie from ~/.config/camu-gatepass-tui/session.json when still valid,
 /// avoiding redundant POST /login/validate calls (which MyCamu strictly rate-limits).
@@ -699,7 +759,7 @@ pub fn login_or_restore(
         && !saved.cookies.is_empty()
         && let Ok(client) = CamuClient::from_saved_session(&saved)
     {
-        match (client.get_gatepass_types(), client.list_gatepasses(&saved.ctx.stu_id)) {
+        match (client.get_gatepass_types(), client.list_leave_book(&saved.ctx.stu_id)) {
             (Ok(types), Ok(passes)) => {
                 // Sessions cached by older versions lack program metadata (timetable &
                 // attendance): sign in once more to pick it up, but keep the working cached
@@ -730,7 +790,7 @@ pub fn login_or_restore(
     let ctx = client.login(normalized_email, password)?;
     let _ = write_saved_session(&client.export_session(normalized_email, &ctx));
     let types = client.get_gatepass_types()?;
-    let passes = client.list_gatepasses(&ctx.stu_id)?;
+    let passes = client.list_leave_book(&ctx.stu_id)?;
     Ok((client, ctx, types, passes, false))
 }
 
@@ -800,8 +860,8 @@ pub fn import_session_cookie(input: &str) -> Result<SavedSession, String> {
     Ok(saved)
 }
 
-/// Client, student context, pass types, existing passes, and the account email.
-pub type RestoredSession = (CamuClient, SessionContext, Vec<GatepassType>, Vec<GatepassRecord>, String);
+/// Client, student context, pass types, existing passes & leaves, and the account email.
+pub type RestoredSession = (CamuClient, SessionContext, Vec<GatepassType>, LeaveBook, String);
 
 /// Restores the cached session without ever calling `/login/validate`.
 pub fn restore_saved_session(base_url: Option<&str>) -> Result<RestoredSession, String> {
@@ -816,7 +876,7 @@ pub fn restore_saved_session(base_url: Option<&str>) -> Result<RestoredSession, 
         .get_gatepass_types()
         .map_err(|e| format!("Session cookie was rejected: {e}"))?;
     let passes = client
-        .list_gatepasses(&saved.ctx.stu_id)
+        .list_leave_book(&saved.ctx.stu_id)
         .map_err(|e| format!("Session cookie was rejected: {e}"))?;
     let _ = write_saved_session(&client.export_session(&saved.email, &saved.ctx));
     Ok((client, saved.ctx, types, passes, saved.email))
@@ -1137,6 +1197,23 @@ mod tests {
         assert!(parse_cookie_input("   ").is_err());
         assert!(parse_cookie_input("has space").is_err());
         assert!(parse_cookie_input("a=b; junk").is_err());
+    }
+
+    #[test]
+    fn get_all_leave_splits_passes_and_leaves() {
+        let out = json!({"data": [
+            {"_id": "G1", "isGatepass": true, "frdt": "2026-12-19T01:00:00Z", "status": "SUB", "prntAp": "SUB"},
+            {"_id": "L1", "refId": "R1", "isGatepass": false, "LvTy": "OD", "start": "2026-12-17T00:00:00Z",
+             "end": "2026-12-17T00:00:00Z", "Rson": "Hackathon", "Stus": "Submitted", "CancelBool": true},
+            {"_id": "L2", "LvTy": "Medical Leave", "FrDt": "2026-12-10", "Stus": "Approved", "rejctRsn": null}
+        ]});
+        let book = parse_leave_book(&out).unwrap();
+        assert_eq!(book.passes.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["G1"]);
+        assert_eq!(book.leaves.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(), ["L1", "L2"], "isGatepass missing → leave");
+        assert!(book.leaves[0].can_cancel() && !book.leaves[1].can_cancel());
+        assert_eq!(book.leaves[0].cancel_path(), "/api/Leave/changeStus/L1/R1");
+        assert!(parse_leave_book(&json!({"data": null})).unwrap().leaves.is_empty());
+        assert!(parse_leave_book(&json!({"errors": {"message": "x"}})).unwrap_err().contains("getAllleave failed"));
     }
 
     #[test]
