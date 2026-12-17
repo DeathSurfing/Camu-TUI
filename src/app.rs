@@ -1,6 +1,6 @@
 use crate::api::{
     CamuClient, DEFAULT_BASE_URL, GatepassRecord, GatepassType, SessionContext, build_payload,
-    find_new_gatepass_id, format_camu_iso, parse_flexible_date, parse_flexible_time,
+    find_new_gatepass_id, format_camu_iso, login_or_restore, parse_flexible_date, parse_flexible_time,
 };
 use crate::cron::{self, CronConfig, CronDayFilter, CronStatus};
 use chrono::{Datelike, Duration, Local, NaiveDate, Weekday};
@@ -1033,16 +1033,8 @@ impl App {
         let tx = self.tx.clone();
 
         thread::spawn(move || {
-            let result = (|| -> Result<(CamuClient, SessionContext, Vec<GatepassType>, Vec<GatepassRecord>), String> {
-                let mut client = CamuClient::new(&base_url)?;
-                let ctx = client.login(&email, &password)?;
-                let types = client.get_gatepass_types()?;
-                let passes = client.list_gatepasses(&ctx.stu_id)?;
-                Ok((client, ctx, types, passes))
-            })();
-
-            match result {
-                Ok((client, ctx, types, passes)) => {
+            match login_or_restore(&base_url, &email, &password) {
+                Ok((client, ctx, types, passes, _reused)) => {
                     let _ = tx.send(WorkerEvent::LoginOk {
                         client,
                         ctx,
@@ -1126,6 +1118,9 @@ impl App {
                 .collect();
 
             for (idx, item) in plan.iter().enumerate() {
+                if idx > 0 {
+                    thread::sleep(std::time::Duration::from_millis(350));
+                }
                 let done = idx + 1;
                 if auto_approve && let Some(ref pending_id) = item.pending_approval_id {
                     match client.approve_gatepass(&ctx, pending_id) {

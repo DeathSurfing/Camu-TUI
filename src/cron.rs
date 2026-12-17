@@ -1,5 +1,6 @@
 use crate::api::{
-    CamuClient, DEFAULT_BASE_URL, build_payload, find_new_gatepass_id, format_camu_iso, parse_flexible_time,
+    DEFAULT_BASE_URL, build_payload, find_new_gatepass_id, format_camu_iso, login_or_restore,
+    parse_flexible_time,
 };
 use chrono::{Datelike, Duration, Local, NaiveDate, Weekday};
 use serde::{Deserialize, Serialize};
@@ -347,9 +348,7 @@ pub fn run_weekly_batch(dry_run: bool) -> Result<Vec<String>, String> {
     let today = Local::now().date_naive();
     let dates = compute_weekly_dates(today, &cfg);
 
-    let mut client = CamuClient::new(&base_url)?;
-    let ctx = client.login(&email, &password)?;
-    let existing = client.list_gatepasses(&ctx.stu_id)?;
+    let (client, ctx, _types, existing, _reused) = login_or_restore(&base_url, &email, &password)?;
     let active_dates: HashSet<String> = existing
         .iter()
         .filter(|r| r.is_active())
@@ -385,7 +384,10 @@ pub fn run_weekly_batch(dry_run: bool) -> Result<Vec<String>, String> {
     let mut skipped = 0usize;
     let mut failed = 0usize;
 
-    for date in dates {
+    for (idx, date) in dates.into_iter().enumerate() {
+        if idx > 0 && !dry_run {
+            std::thread::sleep(std::time::Duration::from_millis(350));
+        }
         let date_str = date.format("%Y-%m-%d").to_string();
         if auto_approve && let Some(pending_id) = pending_by_date.get(&date_str) {
             if dry_run {
@@ -512,14 +514,12 @@ pub fn approve_all_pending_headless() -> Result<Vec<String>, String> {
         .or_else(|_| std::env::var("CAMU_PARENT_PASSWORD"))
         .map_err(|_| "Missing CAMU_PASSWORD. Sign in via `camu` first.".to_string())?;
 
-    let mut client = CamuClient::new(&base_url)?;
-    let ctx = client.login(&email, &password)?;
+    let (client, ctx, _types, all_passes, _reused) = login_or_restore(&base_url, &email, &password)?;
     if ctx.user_type != "parent" {
         return Err(format!("Parent login required to approve (got role={}).", ctx.user_type));
     }
 
-    let pending: Vec<_> = client
-        .list_gatepasses(&ctx.stu_id)?
+    let pending: Vec<_> = all_passes
         .into_iter()
         .filter(|r| r.needs_parent_approval())
         .collect();

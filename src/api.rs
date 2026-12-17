@@ -1,15 +1,20 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::{Local, NaiveDate, NaiveTime};
 use reqwest::blocking::Client;
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, ORIGIN, REFERER};
+use reqwest::header::{
+    ACCEPT, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue, ORIGIN, REFERER, RETRY_AFTER, SET_COOKIE,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const DEFAULT_BASE_URL: &str = "https://student.camu.in";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionContext {
     pub stu_id: String,
     pub in_id: String,
@@ -18,6 +23,51 @@ pub struct SessionContext {
     pub user_type: String,
     pub tz_offset: i32,
     pub hstle_req: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedSession {
+    pub base_url: String,
+    pub email: String,
+    pub cookies: BTreeMap<String, String>,
+    pub api_key: Option<String>,
+    pub tz_offset: i32,
+    pub ctx: SessionContext,
+}
+
+pub fn session_cache_path() -> Result<PathBuf, String> {
+    let home = std::env::var("HOME").map_err(|_| "HOME environment variable is not set".to_string())?;
+    Ok(PathBuf::from(home)
+        .join(".config")
+        .join("camu-gatepass-tui")
+        .join("session.json"))
+}
+
+pub fn load_saved_session() -> Option<SavedSession> {
+    let path = session_cache_path().ok()?;
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn write_saved_session(session: &SavedSession) -> Result<(), String> {
+    let path = session_cache_path()?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
+    }
+    let json = serde_json::to_string_pretty(session).map_err(|e| format!("Serialize error: {e}"))?;
+    fs::write(&path, json).map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+pub fn clear_saved_session() {
+    if let Ok(path) = session_cache_path() {
+        let _ = fs::remove_file(path);
+    }
 }
 
 #[allow(dead_code)]
@@ -157,6 +207,7 @@ pub struct GatepassApplyPayload {
 pub struct CamuClient {
     base_url: String,
     http: Client,
+    cookies: Arc<Mutex<BTreeMap<String, String>>>,
     api_key: Option<String>,
     tz_offset: i32,
 }
@@ -164,7 +215,6 @@ pub struct CamuClient {
 impl CamuClient {
     pub fn new(base_url: &str) -> Result<Self, String> {
         let http = Client::builder()
-            .cookie_store(true)
             .timeout(Duration::from_secs(30))
             .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
             .build()
@@ -175,9 +225,53 @@ impl CamuClient {
         Ok(Self {
             base_url: base_url.trim().trim_end_matches('/').to_string(),
             http,
+            cookies: Arc::new(Mutex::new(BTreeMap::new())),
             api_key: None,
             tz_offset,
         })
+    }
+
+    pub fn from_saved_session(saved: &SavedSession) -> Result<Self, String> {
+        let mut client = Self::new(&saved.base_url)?;
+        if let Ok(mut guard) = client.cookies.lock() {
+            *guard = saved.cookies.clone();
+        }
+        client.api_key = saved.api_key.clone();
+        client.tz_offset = saved.tz_offset;
+        Ok(client)
+    }
+
+    pub fn export_session(&self, email: &str, ctx: &SessionContext) -> SavedSession {
+        let cookies = self.cookies.lock().map(|g| g.clone()).unwrap_or_default();
+        SavedSession {
+            base_url: self.base_url.clone(),
+            email: email.trim().to_string(),
+            cookies,
+            api_key: self.api_key.clone(),
+            tz_offset: self.tz_offset,
+            ctx: ctx.clone(),
+        }
+    }
+
+    fn store_response_cookies(&self, headers: &HeaderMap) {
+        if let Ok(mut jar) = self.cookies.lock() {
+            for val in headers.get_all(SET_COOKIE) {
+                if let Ok(raw) = val.to_str()
+                    && let Some(pair) = raw.split(';').next()
+                    && let Some((name, value)) = pair.split_once('=')
+                {
+                    let name = name.trim();
+                    let value = value.trim();
+                    if !name.is_empty() {
+                        if value.is_empty() {
+                            jar.remove(name);
+                        } else {
+                            jar.insert(name.to_string(), value.to_string());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn build_headers(&self) -> HeaderMap {
@@ -199,7 +293,50 @@ impl CamuClient {
         {
             headers.insert(HeaderName::from_static("api-key"), val);
         }
+        if let Ok(jar) = self.cookies.lock()
+            && !jar.is_empty()
+        {
+            let cookie_str = jar
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            if let Ok(val) = HeaderValue::from_str(&cookie_str) {
+                headers.insert(COOKIE, val);
+            }
+        }
         headers
+    }
+
+    fn format_http_error(method: &str, path: &str, status: reqwest::StatusCode, headers: &HeaderMap, text: &str) -> String {
+        if status.as_u16() == 429 {
+            let retry_hdr = headers
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            let parsed: Option<Value> = serde_json::from_str(text).ok();
+            let retry_body = parsed
+                .as_ref()
+                .and_then(|v| v.get("retryAfter").and_then(Value::as_u64));
+            let msg = parsed
+                .as_ref()
+                .and_then(|v| {
+                    v.get("output")
+                        .and_then(|o| o.get("errors"))
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|e| e.get("message"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or("Too many requests. Please try again later.");
+            let wait_hint = match retry_hdr.or(retry_body) {
+                Some(secs) if secs >= 60 => format!(" Wait ~{} min before retrying.", secs.div_ceil(60)),
+                Some(secs) => format!(" Wait ~{secs}s before retrying."),
+                None => String::new(),
+            };
+            return format!("Rate limited (HTTP 429 on {path}): {msg}{wait_hint}");
+        }
+        format!("HTTP {} on {method} {path}: {text}", status.as_u16())
     }
 
     fn get_output(&self, path: &str) -> Result<Value, String> {
@@ -211,9 +348,11 @@ impl CamuClient {
             .send()
             .map_err(|e| format!("GET {path} failed: {e}"))?;
         let status = resp.status();
+        let resp_headers = resp.headers().clone();
+        self.store_response_cookies(&resp_headers);
         let text = resp.text().map_err(|e| format!("Failed reading response body: {e}"))?;
         if !status.is_success() {
-            return Err(format!("HTTP {} on GET {path}: {text}", status.as_u16()));
+            return Err(Self::format_http_error("GET", path, status, &resp_headers, &text));
         }
         let parsed: Value =
             serde_json::from_str(&text).map_err(|e| format!("Invalid JSON from GET {path}: {e}"))?;
@@ -230,9 +369,11 @@ impl CamuClient {
             .send()
             .map_err(|e| format!("POST {path} failed: {e}"))?;
         let status = resp.status();
+        let resp_headers = resp.headers().clone();
+        self.store_response_cookies(&resp_headers);
         let text = resp.text().map_err(|e| format!("Failed reading response body: {e}"))?;
         if !status.is_success() {
-            return Err(format!("HTTP {} on POST {path}: {text}", status.as_u16()));
+            return Err(Self::format_http_error("POST", path, status, &resp_headers, &text));
         }
         let parsed: Value =
             serde_json::from_str(&text).map_err(|e| format!("Invalid JSON from POST {path}: {e}"))?;
@@ -424,6 +565,47 @@ impl CamuClient {
     }
 }
 
+/// Reuses a cached session cookie from ~/.config/camu-gatepass-tui/session.json when still valid,
+/// avoiding redundant POST /login/validate calls (which MyCamu strictly rate-limits).
+pub fn login_or_restore(
+    base_url: &str,
+    email: &str,
+    password: &str,
+) -> Result<(CamuClient, SessionContext, Vec<GatepassType>, Vec<GatepassRecord>, bool), String> {
+    let normalized_url = base_url.trim().trim_end_matches('/');
+    let normalized_email = email.trim();
+
+    if let Some(saved) = load_saved_session()
+        && saved.base_url.eq_ignore_ascii_case(normalized_url)
+        && saved.email.eq_ignore_ascii_case(normalized_email)
+        && !saved.cookies.is_empty()
+        && let Ok(client) = CamuClient::from_saved_session(&saved)
+    {
+        match (client.get_gatepass_types(), client.list_gatepasses(&saved.ctx.stu_id)) {
+            (Ok(types), Ok(passes)) => {
+                // Persist any refreshed Set-Cookie headers
+                let _ = write_saved_session(&client.export_session(normalized_email, &saved.ctx));
+                return Ok((client, saved.ctx, types, passes, true));
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                // If rate-limited on an API call, don't burn a /login/validate call too
+                if e.contains("HTTP 429") {
+                    return Err(e);
+                }
+                // Session expired (401/etc.) — clear cache and fall through to fresh login
+                clear_saved_session();
+            }
+        }
+    }
+
+    let mut client = CamuClient::new(normalized_url)?;
+    let ctx = client.login(normalized_email, password)?;
+    let _ = write_saved_session(&client.export_session(normalized_email, &ctx));
+    let types = client.get_gatepass_types()?;
+    let passes = client.list_gatepasses(&ctx.stu_id)?;
+    Ok((client, ctx, types, passes, false))
+}
+
 pub fn map_error_code(code: &str) -> &'static str {
     match code {
         "DAY_IS_HOLIDAY" => "Cannot apply on a holiday.",
@@ -610,5 +792,26 @@ mod tests {
         rec.prnt_ap = "APPRVD".into();
         rec.status = "APPRVD".into();
         assert!(!rec.needs_parent_approval());
+    }
+
+    #[test]
+    fn captures_and_serializes_cookies_and_429_message() {
+        let client = CamuClient::new(DEFAULT_BASE_URL).unwrap();
+        let mut hdrs = HeaderMap::new();
+        hdrs.append(SET_COOKIE, HeaderValue::from_static("connect.sid=abc123; Path=/; HttpOnly"));
+        hdrs.append(RETRY_AFTER, HeaderValue::from_static("180"));
+        client.store_response_cookies(&hdrs);
+        let built = client.build_headers();
+        assert_eq!(built.get(COOKIE).unwrap().to_str().unwrap(), "connect.sid=abc123");
+
+        let msg = CamuClient::format_http_error(
+            "POST",
+            "/login/validate",
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            &hdrs,
+            r#"{"output":{"data":null,"errors":[{"code":"RATE_LIMIT_EXCEEDED","message":"Too many requests."}]}}"#,
+        );
+        assert!(msg.contains("HTTP 429"));
+        assert!(msg.contains("3 min"));
     }
 }

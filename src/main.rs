@@ -94,17 +94,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let password = std::env::var("CAMU_PASSWORD")
             .or_else(|_| std::env::var("CAMU_PARENT_PASSWORD"))
             .map_err(|_| "Set CAMU_EMAIL and CAMU_PASSWORD to use --check-auth")?;
-        let mut client = api::CamuClient::new(&base_url)?;
-        let ctx = client.login(&email, &password)?;
-        let types = client.get_gatepass_types()?;
-        let passes = client.list_gatepasses(&ctx.stu_id)?;
+        let (_client, ctx, types, passes, reused) = api::login_or_restore(&base_url, &email, &password)?;
         println!(
-            "OK: {} (role={}, StuID={}, types={}, existing_passes={})",
+            "OK: {} (role={}, StuID={}, types={}, existing_passes={}, session={})",
             ctx.student_name,
             ctx.user_type,
             ctx.stu_id,
             types.len(),
-            passes.len()
+            passes.len(),
+            if reused { "cached" } else { "fresh" }
         );
         return Ok(());
     }
