@@ -129,13 +129,14 @@ pub enum DefaultsField {
     Mode,
     AutoApprove,
     SkipExisting,
+    MinAttendance,
     Cron,
     DryRun,
     CronLog,
 }
 
 impl DefaultsField {
-    pub const SETTINGS: [DefaultsField; 9] = [
+    pub const SETTINGS: [DefaultsField; 10] = [
         DefaultsField::PassType,
         DefaultsField::RangeDays,
         DefaultsField::FromTime,
@@ -145,6 +146,7 @@ impl DefaultsField {
         DefaultsField::Mode,
         DefaultsField::AutoApprove,
         DefaultsField::SkipExisting,
+        DefaultsField::MinAttendance,
     ];
     pub const CRON: [DefaultsField; 3] = [DefaultsField::Cron, DefaultsField::DryRun, DefaultsField::CronLog];
 
@@ -163,6 +165,7 @@ impl DefaultsField {
             DefaultsField::Mode => "Mode",
             DefaultsField::AutoApprove => "Auto-approve",
             DefaultsField::SkipExisting => "Skip duplicates",
+            DefaultsField::MinAttendance => "Min attendance",
             DefaultsField::Cron => "Cron job",
             DefaultsField::DryRun => "Dry run",
             DefaultsField::CronLog => "Recent log",
@@ -170,7 +173,10 @@ impl DefaultsField {
     }
 
     pub fn is_text(self) -> bool {
-        matches!(self, DefaultsField::RangeDays | DefaultsField::Reason)
+        matches!(
+            self,
+            DefaultsField::RangeDays | DefaultsField::Reason | DefaultsField::MinAttendance
+        )
     }
 
     /// From/To time use the stepper instead of a text box.
@@ -1584,6 +1590,7 @@ impl App {
             let value = match f {
                 DefaultsField::RangeDays => self.config.default_range_days.to_string(),
                 DefaultsField::Reason => self.config.reason.clone(),
+                DefaultsField::MinAttendance => self.config.min_attendance_pct.to_string(),
                 _ => String::new(),
             };
             self.editing = Some(Editing {
@@ -1636,6 +1643,11 @@ impl App {
                     self.reset_dates();
                 }
                 self.persist_config("default range");
+            }
+            DefaultsField::MinAttendance => {
+                let next = (i64::from(self.config.min_attendance_pct) + delta).clamp(1, 100) as u8;
+                self.config.min_attendance_pct = next;
+                self.persist_config(&format!("min attendance · {next}%"));
             }
             DefaultsField::DayFilter => {
                 self.config.day_filter = if delta >= 0 {
@@ -1711,6 +1723,14 @@ impl App {
                     Ok(())
                 }
                 _ => Err(format!("Enter a number of days between 0 and {MAX_RANGE_DAYS}.")),
+            },
+            EditTarget::Setting(DefaultsField::MinAttendance) => match value.trim_end_matches('%').parse::<u8>() {
+                Ok(n) if (1..=100).contains(&n) => {
+                    self.config.min_attendance_pct = n;
+                    self.persist_config(&format!("min attendance · {n}%"));
+                    Ok(())
+                }
+                _ => Err("Enter a percentage between 1 and 100.".to_string()),
             },
             EditTarget::Setting(DefaultsField::Reason) => {
                 if value.is_empty() {

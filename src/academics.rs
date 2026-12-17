@@ -324,6 +324,7 @@ impl DayTimetable {
 
 // ───────────────────────────── attendance ─────────────────────────────
 
+#[cfg(test)]
 pub const DEFAULT_MIN_ATTENDANCE: f64 = 75.0;
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -427,6 +428,7 @@ impl AttendanceSummary {
     }
 
     /// `minAttPer`, or 75% when the institute sends `null` / `0`.
+    #[cfg(test)]
     pub fn min_pct(&self) -> f64 {
         self.min_att_per
             .filter(|m| *m > 0.0 && *m <= 100.0)
@@ -441,8 +443,12 @@ impl AttendanceSummary {
         ratio_pct(self.month_present, self.month_total, self.month_pct)
     }
 
+    #[cfg(test)]
     pub fn below_target(&self) -> usize {
-        let min = self.min_pct();
+        self.below_target_for(self.min_pct())
+    }
+
+    pub fn below_target_for(&self, min: f64) -> usize {
         self.subjects
             .iter()
             .filter(|s| s.all > 0 && matches!(s.margin(min), Margin::Attend(_) | Margin::Unreachable))

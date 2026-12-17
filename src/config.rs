@@ -99,6 +99,8 @@ pub struct Config {
     pub apply_mode: ApplyMode,
     pub auto_approve: bool,
     pub skip_existing: bool,
+    /// Minimum attendance percentage target (default 75%).
+    pub min_attendance_pct: u8,
     /// Weekly cron: days after the run day to start (1 = Friday when run on Thursday).
     pub start_offset_days: i64,
     /// Weekly cron: number of consecutive days to cover (7 = Fri..Thu).
@@ -119,6 +121,7 @@ impl Default for Config {
             apply_mode: ApplyMode::PerDay,
             auto_approve: true,
             skip_existing: true,
+            min_attendance_pct: 75,
             start_offset_days: 1,
             num_days: 7,
         }
@@ -143,6 +146,7 @@ impl Config {
         fill(&mut self.to_time, &d.to_time);
         fill(&mut self.reason, &d.reason);
         self.default_range_days = self.default_range_days.clamp(0, MAX_RANGE_DAYS);
+        self.min_attendance_pct = self.min_attendance_pct.clamp(1, 100);
         self.start_offset_days = self.start_offset_days.clamp(0, 14);
         self.num_days = self.num_days.clamp(1, 31);
         self

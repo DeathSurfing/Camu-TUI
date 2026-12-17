@@ -935,6 +935,7 @@ fn defaults_value(app: &App, f: DefaultsField, selected: bool) -> Vec<Span<'stat
             let n = cfg.default_range_days;
             cycler(format!("{n} day{}", if n == 1 { "" } else { "s" }))
         }
+        DefaultsField::MinAttendance => cycler(format!("{}%", cfg.min_attendance_pct)),
         DefaultsField::FromTime | DefaultsField::ToTime => {
             let raw = if f == DefaultsField::FromTime { &cfg.from_time } else { &cfg.to_time };
             let Ok(t) = parse_flexible_time(raw) else {
@@ -1005,6 +1006,9 @@ fn draw_defaults_row(frame: &mut Frame, app: &App, f: DefaultsField, area: Rect)
                     rest
                 };
                 frame.render_widget(Paragraph::new(note), rest);
+            } else if f == DefaultsField::MinAttendance && selected && rest.width >= 10 {
+                let w = rest.width.min(24);
+                frame.render_widget(track(f64::from(cfg.min_attendance_pct), 100.0), Rect { width: w, ..rest });
             }
             return;
         }
@@ -1469,8 +1473,7 @@ fn pct_stat(pct: f64, present: u32, total: u32, min: f64, width: u16) -> (Line<'
 
 /// Overall · This month · Target. With `donuts` (wide terminals) each percentage gets a donut
 /// chart beside it and the meter line becomes a `missed` count.
-fn draw_attendance_strip(frame: &mut Frame, a: &AttendanceSummary, area: Rect, donuts: bool) {
-    let min = a.min_pct();
+fn draw_attendance_strip(frame: &mut Frame, a: &AttendanceSummary, min: f64, area: Rect, donuts: bool) {
     let cols = Layout::horizontal([Constraint::Ratio(1, 3); 3]).spacing(3).split(area);
     let stats = [
         ("Overall", a.overall(), a.overall_present, a.overall_total),
@@ -1488,7 +1491,7 @@ fn draw_attendance_strip(frame: &mut Frame, a: &AttendanceSummary, area: Rect, d
         let missed = Line::from(Span::styled(format!("{} missed", total - present), muted()));
         stat_block(frame, Rect { y: text.y + 1, ..text }, title, v, missed);
     }
-    let below = a.below_target();
+    let below = a.below_target_for(min);
     let status = if a.subjects.is_empty() {
         Line::default()
     } else if below > 0 {
@@ -1509,7 +1512,7 @@ fn draw_attendance_strip(frame: &mut Frame, a: &AttendanceSummary, area: Rect, d
     );
 }
 
-fn draw_subjects(frame: &mut Frame, app: &App, a: &AttendanceSummary, area: Rect) {
+fn draw_subjects(frame: &mut Frame, app: &App, a: &AttendanceSummary, min: f64, area: Rect) {
     let right = if app.att_loading {
         Line::from(vec![Span::styled(format!("{} ", spinner(app)), accent()), Span::styled("refreshing", muted())])
     } else {
@@ -1525,7 +1528,6 @@ fn draw_subjects(frame: &mut Frame, app: &App, a: &AttendanceSummary, area: Rect
         frame.render_widget(Paragraph::new(Span::styled("No subject-wise attendance yet.", soft())), body);
         return;
     }
-    let min = a.min_pct();
     let w = body.width as usize;
     let show_code = w >= 90;
     let bar_w: usize = if w >= 100 { 16 } else { 10 };
@@ -1703,15 +1705,16 @@ fn draw_attendance(frame: &mut Frame, app: &App, area: Rect) {
         draw_fetch_state(frame, app, body_below(area, 2), &state, "attendance");
         return;
     };
+    let min = f64::from(app.config.min_attendance_pct);
     // Donuts need room: ≥100 columns and enough rows to keep the subject list comfortable.
     let donuts = area.width >= 100 && area.height >= 24;
     let strip_h = if donuts { 5 } else { 3 };
-    draw_attendance_strip(frame, a, Rect { height: strip_h.min(area.height), ..area }, donuts);
+    draw_attendance_strip(frame, a, min, Rect { height: strip_h.min(area.height), ..area }, donuts);
     let rest = body_below(area, strip_h + 2);
     if app.att_log.is_some() {
         draw_attendance_log(frame, app, rest);
     } else {
-        draw_subjects(frame, app, a, rest);
+        draw_subjects(frame, app, a, min, rest);
     }
 }
 
