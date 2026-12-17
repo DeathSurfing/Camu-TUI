@@ -1,3 +1,4 @@
+use crate::academics::{AttendanceLogEntry, AttendanceSummary, DayTimetable, value_to_string};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::{Local, NaiveDate, NaiveTime};
 use reqwest::blocking::Client;
@@ -14,7 +15,7 @@ use std::time::Duration;
 
 pub const DEFAULT_BASE_URL: &str = "https://student.camu.in";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionContext {
     pub stu_id: String,
     pub in_id: String,
@@ -23,6 +24,98 @@ pub struct SessionContext {
     pub user_type: String,
     pub tz_offset: i32,
     pub hstle_req: String,
+    // Program metadata from `progressionData[0]` (timetable & attendance). Defaulted so
+    // `session.json` files written by older versions still load.
+    #[serde(default)]
+    pub pr_id: String,
+    #[serde(default)]
+    pub cr_id: String,
+    #[serde(default)]
+    pub ac_yr: String,
+    #[serde(default)]
+    pub dept_id: String,
+    #[serde(default)]
+    pub sem_id: String,
+    #[serde(default)]
+    pub sec_id: String,
+    #[serde(default)]
+    pub cm_prog_id: String,
+    #[serde(default)]
+    pub is_fe: bool,
+    #[serde(default)]
+    pub ac_yr_nm: String,
+    #[serde(default)]
+    pub sem_name: String,
+}
+
+impl SessionContext {
+    /// Whether the program fields needed by the timetable/attendance APIs are known.
+    pub fn has_program_meta(&self) -> bool {
+        !self.pr_id.is_empty() && !self.cr_id.is_empty()
+    }
+
+    /// Copies program fields out of a `progressionData[0]` object.
+    pub fn apply_progression(&mut self, prog: &Value) {
+        let get = |k: &str| prog.get(k).map(value_to_string).unwrap_or_default();
+        self.pr_id = get("PrID");
+        self.cr_id = get("CrID");
+        self.ac_yr = get("AcYr");
+        self.dept_id = get("DeptID");
+        self.sem_id = get("SemID");
+        self.sec_id = get("SecID");
+        self.cm_prog_id = get("_id");
+        self.ac_yr_nm = get("AcYrNm");
+        self.sem_name = get("SemName");
+        self.is_fe = prog.get("isFE").is_some_and(|v| v.as_bool().unwrap_or(false));
+    }
+}
+
+/// `/api/Timetable/get` request for one day.
+pub fn timetable_body(ctx: &SessionContext, date: NaiveDate, user_time: &str) -> Value {
+    let day = date.format("%Y-%m-%d").to_string();
+    json!({
+        "PrID": ctx.pr_id,
+        "CrID": ctx.cr_id,
+        "AcYr": ctx.ac_yr,
+        "DeptID": ctx.dept_id,
+        "SemID": ctx.sem_id,
+        "SecID": ctx.sec_id,
+        "start": day,
+        "end": day,
+        "usrTime": user_time,
+        "schdlTyp": "slctdSchdl",
+        "isShowCancelledPeriod": true,
+        "isFromTt": true
+    })
+}
+
+/// `/api/Attendance/getDtaForStupage` request.
+pub fn attendance_body(ctx: &SessionContext) -> Value {
+    json!({
+        "InId": ctx.in_id,
+        "PrID": ctx.pr_id,
+        "CrID": ctx.cr_id,
+        "DeptID": ctx.dept_id,
+        "SemID": ctx.sem_id,
+        "AcYr": ctx.ac_yr,
+        "SecID": ctx.sec_id,
+        "CmProgID": ctx.cm_prog_id,
+        "StuID": ctx.stu_id,
+        "isFE": ctx.is_fe,
+        "isForWeb": true,
+        "isFrAbLg": true,
+        "isMinAttPer": true
+    })
+}
+
+/// `/api/getAttendanceByAttTypAndSubj` request.
+pub fn attendance_log_body(ctx: &SessionContext, subj_id: &str) -> Value {
+    json!({
+        "CmProgID": ctx.cm_prog_id,
+        "isFE": ctx.is_fe,
+        "AttenTy": ["PerAtt"],
+        "SubID": subj_id
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,7 +234,7 @@ pub struct GatepassRecord {
 }
 
 impl GatepassRecord {
-    pub fn from_date_prefix(&self) -> Option<&str> {
+    pub fn start_date_prefix(&self) -> Option<&str> {
         self.frdt.get(..10)
     }
 
@@ -467,7 +560,7 @@ impl CamuClient {
             .unwrap_or("true")
             .to_string();
 
-        Ok(SessionContext {
+        let mut ctx = SessionContext {
             stu_id,
             in_id,
             user_id,
@@ -475,7 +568,29 @@ impl CamuClient {
             user_type,
             tz_offset: self.tz_offset,
             hstle_req,
-        })
+            ..SessionContext::default()
+        };
+        ctx.apply_progression(prog);
+        Ok(ctx)
+    }
+
+    /// One day's timetable (periods + holidays).
+    pub fn get_timetable(&self, ctx: &SessionContext, date: NaiveDate) -> Result<DayTimetable, String> {
+        let user_time = Local::now().format("%d-%m-%Y, %I:%M %p").to_string();
+        let output = self.post_output("/api/Timetable/get", &timetable_body(ctx, date, &user_time))?;
+        DayTimetable::from_output(&output)
+    }
+
+    /// Overall, monthly and subject-wise attendance.
+    pub fn get_attendance(&self, ctx: &SessionContext) -> Result<AttendanceSummary, String> {
+        let output = self.post_output("/api/Attendance/getDtaForStupage", &attendance_body(ctx))?;
+        AttendanceSummary::from_output(&output)
+    }
+
+    /// Period-by-period attendance for one subject (newest first).
+    pub fn get_attendance_log(&self, ctx: &SessionContext, subj_id: &str) -> Result<Vec<AttendanceLogEntry>, String> {
+        let output = self.post_output("/api/getAttendanceByAttTypAndSubj", &attendance_log_body(ctx, subj_id))?;
+        AttendanceLogEntry::list_from_output(&output)
     }
 
     pub fn get_student_detail(&self, stu_id: &str) -> Result<Value, String> {
@@ -565,13 +680,16 @@ impl CamuClient {
     }
 }
 
+/// Client, student context, pass types, existing passes, and whether the cached cookie was reused.
+pub type LoginResult = (CamuClient, SessionContext, Vec<GatepassType>, Vec<GatepassRecord>, bool);
+
 /// Reuses a cached session cookie from ~/.config/camu-gatepass-tui/session.json when still valid,
 /// avoiding redundant POST /login/validate calls (which MyCamu strictly rate-limits).
 pub fn login_or_restore(
     base_url: &str,
     email: &str,
     password: &str,
-) -> Result<(CamuClient, SessionContext, Vec<GatepassType>, Vec<GatepassRecord>, bool), String> {
+) -> Result<LoginResult, String> {
     let normalized_url = base_url.trim().trim_end_matches('/');
     let normalized_email = email.trim();
 
@@ -583,6 +701,16 @@ pub fn login_or_restore(
     {
         match (client.get_gatepass_types(), client.list_gatepasses(&saved.ctx.stu_id)) {
             (Ok(types), Ok(passes)) => {
+                // Sessions cached by older versions lack program metadata (timetable &
+                // attendance): sign in once more to pick it up, but keep the working cached
+                // session if that fails (e.g. /login/validate is rate-limited).
+                if !saved.ctx.has_program_meta()
+                    && let Ok(mut fresh) = CamuClient::new(normalized_url)
+                    && let Ok(ctx) = fresh.login(normalized_email, password)
+                {
+                    let _ = write_saved_session(&fresh.export_session(normalized_email, &ctx));
+                    return Ok((fresh, ctx, types, passes, false));
+                }
                 // Persist any refreshed Set-Cookie headers
                 let _ = write_saved_session(&client.export_session(normalized_email, &saved.ctx));
                 return Ok((client, saved.ctx, types, passes, true));
@@ -604,6 +732,94 @@ pub fn login_or_restore(
     let types = client.get_gatepass_types()?;
     let passes = client.list_gatepasses(&ctx.stu_id)?;
     Ok((client, ctx, types, passes, false))
+}
+
+/// Parses a user-supplied cookie. Accepts a bare `connect.sid` value, `name=value`,
+/// a full `Cookie:` header (`a=1; b=2`), optionally wrapped in quotes.
+pub fn parse_cookie_input(input: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut s = input.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    if s.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("cookie:")) {
+        s = s[7..].trim();
+    }
+    if s.is_empty() {
+        return Err("Cookie is empty.".to_string());
+    }
+    let mut out = BTreeMap::new();
+    if !s.contains('=') {
+        if s.contains(char::is_whitespace) || s.contains(';') {
+            return Err("Cookie value must not contain spaces or ';'.".to_string());
+        }
+        out.insert("connect.sid".to_string(), s.to_string());
+        return Ok(out);
+    }
+    for part in s.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = part.split_once('=') else {
+            return Err(format!("Malformed cookie segment '{part}' (expected name=value)."));
+        };
+        let (name, value) = (name.trim(), value.trim());
+        // Skip Set-Cookie attributes if a raw Set-Cookie line was pasted.
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "path" | "domain" | "expires" | "max-age" | "samesite"
+        ) {
+            continue;
+        }
+        if name.is_empty() || value.is_empty() || value.contains(char::is_whitespace) {
+            return Err(format!("Malformed cookie segment '{part}'."));
+        }
+        out.insert(name.to_string(), value.to_string());
+    }
+    if out.is_empty() {
+        return Err("No cookies found in input.".to_string());
+    }
+    Ok(out)
+}
+
+/// Merges freshly imported cookies into a cached session (new values win).
+pub fn apply_cookies(saved: &mut SavedSession, cookies: BTreeMap<String, String>) {
+    saved.cookies.extend(cookies);
+}
+
+/// `camu --set-cookie` / TUI cookie field: stores a browser `connect.sid` in `session.json`
+/// so the app can skip `/login/validate` (useful while it is rate-limited with HTTP 429).
+///
+/// Needs the student context cached by one earlier successful sign-in.
+pub fn import_session_cookie(input: &str) -> Result<SavedSession, String> {
+    let cookies = parse_cookie_input(input)?;
+    let mut saved = load_saved_session().ok_or_else(|| {
+        "No cached session (session.json) found. Cookie import reuses the student details from one \
+         earlier successful sign-in — sign in once with email & password, then import cookies later."
+            .to_string()
+    })?;
+    apply_cookies(&mut saved, cookies);
+    write_saved_session(&saved)?;
+    Ok(saved)
+}
+
+/// Client, student context, pass types, existing passes, and the account email.
+pub type RestoredSession = (CamuClient, SessionContext, Vec<GatepassType>, Vec<GatepassRecord>, String);
+
+/// Restores the cached session without ever calling `/login/validate`.
+pub fn restore_saved_session(base_url: Option<&str>) -> Result<RestoredSession, String> {
+    let saved = load_saved_session().ok_or_else(|| "No cached session found.".to_string())?;
+    if let Some(url) = base_url
+        && !saved.base_url.eq_ignore_ascii_case(url.trim().trim_end_matches('/'))
+    {
+        return Err(format!("Cached session is for {}, not {}.", saved.base_url, url.trim()));
+    }
+    let client = CamuClient::from_saved_session(&saved)?;
+    let types = client
+        .get_gatepass_types()
+        .map_err(|e| format!("Session cookie was rejected: {e}"))?;
+    let passes = client
+        .list_gatepasses(&saved.ctx.stu_id)
+        .map_err(|e| format!("Session cookie was rejected: {e}"))?;
+    let _ = write_saved_session(&client.export_session(&saved.email, &saved.ctx));
+    Ok((client, saved.ctx, types, passes, saved.email))
 }
 
 pub fn map_error_code(code: &str) -> &'static str {
@@ -742,6 +958,70 @@ pub fn format_camu_iso(date: NaiveDate, time: NaiveTime) -> String {
 mod tests {
     use super::*;
 
+    fn program_ctx() -> SessionContext {
+        let mut ctx = SessionContext {
+            stu_id: "S1".into(),
+            in_id: "I1".into(),
+            ..SessionContext::default()
+        };
+        ctx.apply_progression(&json!({
+            "_id": "CMP1", "PrID": "PR1", "CrID": "CR1", "AcYr": 2026, "DeptID": "D1",
+            "SemID": "SEM5", "SecID": "SECA", "isFE": false, "AcYrNm": "2026-27", "SemName": "Semester 5",
+            "StuID": "S1", "InId": "I1"
+        }));
+        ctx
+    }
+
+    #[test]
+    fn old_session_json_still_loads_without_program_meta() {
+        // Shape written by v0.1.x (no program fields).
+        let raw = r#"{
+          "base_url": "https://student.camu.in", "email": "p@example.com",
+          "cookies": {"connect.sid": "x"}, "api_key": null, "tz_offset": 330,
+          "ctx": {"stu_id": "S1", "in_id": "I1", "user_id": "P1", "student_name": "Jane",
+                  "user_type": "parent", "tz_offset": 330, "hstle_req": "true"}
+        }"#;
+        let saved: SavedSession = serde_json::from_str(raw).unwrap();
+        assert!(!saved.ctx.has_program_meta());
+        assert_eq!(saved.ctx.pr_id, "");
+        assert!(!saved.ctx.is_fe);
+        // And the new fields round-trip.
+        let ctx = program_ctx();
+        let back: SessionContext = serde_json::from_value(serde_json::to_value(&ctx).unwrap()).unwrap();
+        assert!(back.has_program_meta());
+        assert_eq!(back.cm_prog_id, "CMP1");
+        assert_eq!(back.ac_yr, "2026", "numeric AcYr becomes text");
+        assert_eq!(back.sem_name, "Semester 5");
+    }
+
+    #[test]
+    fn academic_request_bodies_match_mycamu_contract() {
+        let ctx = program_ctx();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let tt = timetable_body(&ctx, d, "17-12-2026, 09:05 AM");
+        assert_eq!(
+            tt,
+            json!({
+                "PrID": "PR1", "CrID": "CR1", "AcYr": "2026", "DeptID": "D1", "SemID": "SEM5", "SecID": "SECA",
+                "start": "2026-12-17", "end": "2026-12-17", "usrTime": "17-12-2026, 09:05 AM",
+                "schdlTyp": "slctdSchdl", "isShowCancelledPeriod": true, "isFromTt": true
+            })
+        );
+        let att = attendance_body(&ctx);
+        assert_eq!(
+            att,
+            json!({
+                "InId": "I1", "PrID": "PR1", "CrID": "CR1", "DeptID": "D1", "SemID": "SEM5", "AcYr": "2026",
+                "SecID": "SECA", "CmProgID": "CMP1", "StuID": "S1", "isFE": false,
+                "isForWeb": true, "isFrAbLg": true, "isMinAttPer": true
+            })
+        );
+        assert_eq!(
+            attendance_log_body(&ctx, "SUB9"),
+            json!({"CmProgID": "CMP1", "isFE": false, "AttenTy": ["PerAtt"], "SubID": "SUB9"})
+        );
+    }
+
     #[test]
     fn parses_dates_and_times_to_camu_iso() {
         let d = parse_flexible_date("19-Dec-2026").unwrap();
@@ -761,6 +1041,7 @@ mod tests {
             user_type: "parent".into(),
             tz_offset: 330,
             hstle_req: "true".into(),
+            ..SessionContext::default()
         };
         let p = build_payload(
             &ctx,
@@ -813,5 +1094,53 @@ mod tests {
         );
         assert!(msg.contains("HTTP 429"));
         assert!(msg.contains("3 min"));
+    }
+
+    #[test]
+    fn parses_cookie_inputs() {
+        let bare = parse_cookie_input("  s%3Aabc.def  ").unwrap();
+        assert_eq!(bare.get("connect.sid").map(String::as_str), Some("s%3Aabc.def"));
+
+        let named = parse_cookie_input("\"connect.sid=s%3Axyz\"").unwrap();
+        assert_eq!(named.get("connect.sid").map(String::as_str), Some("s%3Axyz"));
+
+        let header = parse_cookie_input("Cookie: connect.sid=abc; other=1").unwrap();
+        assert_eq!(header.len(), 2);
+        assert_eq!(header.get("other").map(String::as_str), Some("1"));
+
+        let set_cookie = parse_cookie_input("connect.sid=abc; Path=/; HttpOnly=1").unwrap();
+        assert_eq!(set_cookie.get("connect.sid").map(String::as_str), Some("abc"));
+        assert!(!set_cookie.contains_key("Path"));
+
+        assert!(parse_cookie_input("   ").is_err());
+        assert!(parse_cookie_input("has space").is_err());
+        assert!(parse_cookie_input("a=b; junk").is_err());
+    }
+
+    #[test]
+    fn applying_cookies_overrides_and_keeps_others() {
+        let mut saved = SavedSession {
+            base_url: DEFAULT_BASE_URL.into(),
+            email: "p@example.com".into(),
+            cookies: BTreeMap::from([("connect.sid".into(), "old".into()), ("lang".into(), "en".into())]),
+            api_key: None,
+            tz_offset: 330,
+            ctx: SessionContext {
+                stu_id: "S1".into(),
+                in_id: "I1".into(),
+                user_id: "P1".into(),
+                student_name: "Jane".into(),
+                user_type: "parent".into(),
+                tz_offset: 330,
+                hstle_req: "true".into(),
+                ..SessionContext::default()
+            },
+        };
+        apply_cookies(&mut saved, parse_cookie_input("new").unwrap());
+        assert_eq!(saved.cookies.get("connect.sid").map(String::as_str), Some("new"));
+        assert_eq!(saved.cookies.get("lang").map(String::as_str), Some("en"));
+        let client = CamuClient::from_saved_session(&saved).unwrap();
+        let hdr = client.build_headers();
+        assert_eq!(hdr.get(COOKIE).unwrap().to_str().unwrap(), "connect.sid=new; lang=en");
     }
 }

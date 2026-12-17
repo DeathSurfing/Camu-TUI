@@ -1,9 +1,6 @@
-use crate::api::{
-    DEFAULT_BASE_URL, build_payload, find_new_gatepass_id, format_camu_iso, login_or_restore,
-    parse_flexible_time,
-};
-use chrono::{Datelike, Duration, Local, NaiveDate, Weekday};
-use serde::{Deserialize, Serialize};
+use crate::api::{build_payload, find_new_gatepass_id, format_camu_iso, login_or_restore, parse_flexible_time};
+use crate::config::{self, Config};
+use chrono::{Datelike, Duration, Local, NaiveDate};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -13,84 +10,17 @@ use std::process::{Command, Stdio};
 pub const CRON_MARKER: &str = "# camu-gatepass-tui-weekly";
 pub const CRON_SCHEDULE: &str = "0 14 * * 4"; // Every Thursday at 2:00 PM IST
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CronDayFilter {
-    EveryDay,
-    WeekendsOnly,
-    WeekdaysOnly,
-}
-
-impl CronDayFilter {
-    pub fn matches(self, date: NaiveDate) -> bool {
-        let is_weekend = matches!(date.weekday(), Weekday::Sat | Weekday::Sun);
-        match self {
-            CronDayFilter::EveryDay => true,
-            CronDayFilter::WeekendsOnly => is_weekend,
-            CronDayFilter::WeekdaysOnly => !is_weekend,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            CronDayFilter::EveryDay => "Every day (7 days: Fri → Thu)",
-            CronDayFilter::WeekendsOnly => "Weekends only (Sat & Sun)",
-            CronDayFilter::WeekdaysOnly => "Weekdays only (Mon–Fri)",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CronConfig {
-    pub base_url: String,
-    pub pass_cd: String,
-    pub pass_name: String,
-    pub from_time: String,
-    pub to_time: String,
-    pub reason: String,
-    pub day_filter: CronDayFilter,
-    pub auto_approve: bool,
-    pub skip_existing: bool,
-    /// Number of days after run day to start (1 = Friday when run on Thursday).
-    pub start_offset_days: i64,
-    /// Number of consecutive days to cover (7 = entire following week Fri..Thu).
-    pub num_days: i64,
-}
-
-impl Default for CronConfig {
-    fn default() -> Self {
-        Self {
-            base_url: DEFAULT_BASE_URL.to_string(),
-            pass_cd: "WEEK_END_PASS".to_string(),
-            pass_name: "Week End Gate Pass".to_string(),
-            from_time: "1:00 AM".to_string(),
-            to_time: "11:00 PM".to_string(),
-            reason: "outing".to_string(),
-            day_filter: CronDayFilter::EveryDay,
-            auto_approve: true,
-            skip_existing: true,
-            start_offset_days: 1,
-            num_days: 7,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct CronStatus {
     pub enabled: bool,
     pub crontab_line: Option<String>,
-    pub config: CronConfig,
+    pub config: Config,
     pub has_saved_creds: bool,
     pub log_tail: Vec<String>,
 }
 
 pub fn config_dir() -> Result<PathBuf, String> {
-    let home = std::env::var("HOME").map_err(|_| "HOME environment variable is not set".to_string())?;
-    Ok(PathBuf::from(home).join(".config").join("camu-gatepass-tui"))
-}
-
-pub fn config_path() -> Result<PathBuf, String> {
-    Ok(config_dir()?.join("cron.json"))
+    config::config_dir()
 }
 
 pub fn creds_path() -> Result<PathBuf, String> {
@@ -99,22 +29,6 @@ pub fn creds_path() -> Result<PathBuf, String> {
 
 pub fn log_path() -> Result<PathBuf, String> {
     Ok(config_dir()?.join("cron.log"))
-}
-
-pub fn load_config() -> CronConfig {
-    config_path()
-        .ok()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<CronConfig>(&s).ok())
-        .unwrap_or_default()
-}
-
-pub fn save_config(cfg: &CronConfig) -> Result<(), String> {
-    let dir = config_dir()?;
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed creating {}: {e}", dir.display()))?;
-    let path = config_path()?;
-    let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("Serialize error: {e}"))?;
-    fs::write(&path, json).map_err(|e| format!("Failed writing {}: {e}", path.display()))
 }
 
 pub fn save_credentials(base_url: &str, email: &str, password: &str) -> Result<(), String> {
@@ -219,7 +133,7 @@ pub fn get_status() -> CronStatus {
         .find(|line| line.contains(CRON_MARKER) && !line.trim_start().starts_with('#'))
         .map(|s| s.to_string());
     let enabled = crontab_line.is_some();
-    let config = load_config();
+    let config = config::load();
     let has_saved_creds = creds_path().map(|p| p.is_file()).unwrap_or(false);
     let log_tail = read_log_tail(20);
 
@@ -232,8 +146,8 @@ pub fn get_status() -> CronStatus {
     }
 }
 
-pub fn enable_cron(cfg: &CronConfig, creds: Option<(&str, &str)>) -> Result<CronStatus, String> {
-    save_config(cfg)?;
+pub fn enable_cron(cfg: &Config, creds: Option<(&str, &str)>) -> Result<CronStatus, String> {
+    config::save(cfg)?;
     if let Some((email, password)) = creds
         && !email.trim().is_empty()
         && !password.is_empty()
@@ -272,7 +186,8 @@ pub fn disable_cron() -> Result<CronStatus, String> {
     Ok(get_status())
 }
 
-pub fn next_thursday_2pm_label() -> String {
+/// Next Thursday 2:00 PM run day plus the Fri..Thu window it covers.
+pub fn next_run_window() -> (NaiveDate, NaiveDate, NaiveDate) {
     let now = Local::now();
     let today = now.date_naive();
     let cur_wd = today.weekday().num_days_from_monday() as i64; // Mon=0 .. Thu=3
@@ -281,8 +196,11 @@ pub fn next_thursday_2pm_label() -> String {
         days = 7;
     }
     let next_thu = today + Duration::days(days);
-    let win_start = next_thu + Duration::days(1);
-    let win_end = next_thu + Duration::days(7);
+    (next_thu, next_thu + Duration::days(1), next_thu + Duration::days(7))
+}
+
+pub fn next_thursday_2pm_label() -> String {
+    let (next_thu, win_start, win_end) = next_run_window();
     format!(
         "Thu {} 2:00 PM IST  (covers {} → {})",
         next_thu.format("%d-%b-%Y"),
@@ -291,7 +209,7 @@ pub fn next_thursday_2pm_label() -> String {
     )
 }
 
-pub fn compute_weekly_dates(today: NaiveDate, cfg: &CronConfig) -> Vec<NaiveDate> {
+pub fn compute_weekly_dates(today: NaiveDate, cfg: &Config) -> Vec<NaiveDate> {
     let start = today + Duration::days(cfg.start_offset_days);
     let count = cfg.num_days.clamp(1, 31);
     (0..count)
@@ -331,7 +249,7 @@ pub fn run_weekly_batch(dry_run: bool) -> Result<Vec<String>, String> {
     {
         let _ = dotenvy::from_path(p);
     }
-    let cfg = load_config();
+    let cfg = config::load();
     let base_url = std::env::var("CAMU_BASE_URL").unwrap_or_else(|_| cfg.base_url.clone());
     let email = std::env::var("CAMU_EMAIL")
         .or_else(|_| std::env::var("CAMU_PARENT_EMAIL"))
@@ -352,12 +270,12 @@ pub fn run_weekly_batch(dry_run: bool) -> Result<Vec<String>, String> {
     let active_dates: HashSet<String> = existing
         .iter()
         .filter(|r| r.is_active())
-        .filter_map(|r| r.from_date_prefix().map(|s| s.to_string()))
+        .filter_map(|r| r.start_date_prefix().map(|s| s.to_string()))
         .collect();
     let pending_by_date: std::collections::HashMap<String, String> = existing
         .iter()
         .filter(|r| r.needs_parent_approval())
-        .filter_map(|r| r.from_date_prefix().map(|d| (d.to_string(), r.id.clone())))
+        .filter_map(|r| r.start_date_prefix().map(|d| (d.to_string(), r.id.clone())))
         .collect();
     let mut existing_ids: HashSet<String> = existing
         .iter()
@@ -505,7 +423,7 @@ pub fn approve_all_pending_headless() -> Result<Vec<String>, String> {
     {
         let _ = dotenvy::from_path(p);
     }
-    let cfg = load_config();
+    let cfg = config::load();
     let base_url = std::env::var("CAMU_BASE_URL").unwrap_or_else(|_| cfg.base_url.clone());
     let email = std::env::var("CAMU_EMAIL")
         .or_else(|_| std::env::var("CAMU_PARENT_EMAIL"))
@@ -530,7 +448,7 @@ pub fn approve_all_pending_headless() -> Result<Vec<String>, String> {
 
     let mut lines = Vec::new();
     for rec in pending {
-        let date = rec.from_date_prefix().unwrap_or(&rec.frdt);
+        let date = rec.start_date_prefix().unwrap_or(&rec.frdt);
         match client.approve_gatepass(&ctx, &rec.id) {
             Ok(_) => lines.push(format!("APPROVED {date} ({})", rec.id)),
             Err(e) => lines.push(format!("FAILED   {date} ({}): {e}", rec.id)),
@@ -543,14 +461,36 @@ pub fn approve_all_pending_headless() -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
 
+    use crate::config::DayFilter;
+    use chrono::Weekday;
+
     #[test]
     fn thursday_weekly_dates_cover_friday_to_thursday() {
         let thu = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
         assert_eq!(thu.weekday(), Weekday::Thu);
-        let cfg = CronConfig::default();
+        let cfg = Config::default();
         let dates = compute_weekly_dates(thu, &cfg);
         assert_eq!(dates.len(), 7);
         assert_eq!(dates[0], NaiveDate::from_ymd_opt(2026, 12, 18).unwrap()); // Fri
         assert_eq!(dates[6], NaiveDate::from_ymd_opt(2026, 12, 24).unwrap()); // Thu
+    }
+
+    #[test]
+    fn weekly_dates_respect_shared_day_filter() {
+        let thu = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
+        let cfg = Config { day_filter: DayFilter::WeekendsOnly, ..Config::default() };
+        let dates = compute_weekly_dates(thu, &cfg);
+        assert_eq!(
+            dates,
+            vec![NaiveDate::from_ymd_opt(2026, 12, 19).unwrap(), NaiveDate::from_ymd_opt(2026, 12, 20).unwrap()]
+        );
+    }
+
+    #[test]
+    fn crontab_line_runs_weekly_with_marker() {
+        let line = build_crontab_line().unwrap();
+        assert!(line.starts_with(CRON_SCHEDULE));
+        assert!(line.contains("--run-weekly"));
+        assert!(line.ends_with(CRON_MARKER));
     }
 }

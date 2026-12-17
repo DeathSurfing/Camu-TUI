@@ -1,12 +1,12 @@
 [package]
 name = "camu-tui"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
-description = "Interactive TUI to apply and parent-approve MyCamu gate passes across a date range"
+description = "Minimal Rust TUI for MyCamu: gate pass date-range automation, weekly cron, daily timetable, and attendance tracker"
 license = "MIT"
 repository = "https://github.com/DeathSurfing/Camu-TUI"
 readme = "README.md"
-keywords = ["camu", "mycamu", "tui", "gatepass", "cli"]
+keywords = ["camu", "mycamu", "tui", "timetable", "attendance"]
 categories = ["command-line-utilities"]
 exclude = [".env*"]
 
@@ -17,9 +17,9 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", features = ["clock"] }
-crossterm = "0.28"
+crossterm = "0.29"
 dotenvy = "0.15"
-ratatui = "0.29"
+ratatui = "0.30"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "cookies", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
