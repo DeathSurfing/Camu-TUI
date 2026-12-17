@@ -143,7 +143,7 @@ pub fn resolve_binary_path() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("Could not resolve binary path: {e}"))?;
     // If running via `cargo run` (target/debug/...), prefer sibling target/release binary if it exists
     if let Some(target_dir) = exe.parent().and_then(|p| p.parent()) {
-        let release_bin = target_dir.join("release").join("camu-gatepass-tui");
+        let release_bin = target_dir.join("release").join("camu");
         if release_bin.is_file() {
             return Ok(release_bin);
         }

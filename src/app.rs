@@ -27,14 +27,16 @@ pub enum LoginField {
     BaseUrl,
     Email,
     Password,
+    RememberCreds,
     Submit,
 }
 
 impl LoginField {
-    const ALL: [LoginField; 4] = [
+    const ALL: [LoginField; 5] = [
         LoginField::BaseUrl,
         LoginField::Email,
         LoginField::Password,
+        LoginField::RememberCreds,
         LoginField::Submit,
     ];
 
@@ -228,6 +230,7 @@ pub struct App {
     pub base_url: String,
     pub email: String,
     pub password: String,
+    pub remember_creds: bool,
     pub login_field: LoginField,
     pub login_error: Option<String>,
 
@@ -270,7 +273,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(force_login: bool) -> Self {
         let (tx, rx) = mpsc::channel();
         let base_url = std::env::var("CAMU_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_string());
         let email = std::env::var("CAMU_EMAIL")
@@ -298,6 +301,7 @@ impl App {
             base_url,
             email,
             password,
+            remember_creds: true,
             login_field,
             login_error: None,
             client: None,
@@ -318,7 +322,7 @@ impl App {
             progress_done: 0,
             progress_total: 0,
             logs: Vec::new(),
-            status_banner: "Enter your MyCamu parent credentials to begin.".to_string(),
+            status_banner: "Enter your MyCamu parent email & password, then press Enter.".to_string(),
             pass_table_idx: 0,
             confirm_cancel_id: None,
             cron_status: cron::get_status(),
@@ -327,7 +331,7 @@ impl App {
             rx,
         };
 
-        if !app.email.trim().is_empty() && !app.password.is_empty() {
+        if !force_login && !app.email.trim().is_empty() && !app.password.is_empty() {
             app.start_login();
         }
         app
@@ -377,6 +381,10 @@ impl App {
                 self.ctx = Some(ctx);
                 self.pass_types = types;
                 self.existing_passes = passes;
+                if self.remember_creds && !self.email.trim().is_empty() && !self.password.is_empty() {
+                    let _ = cron::save_credentials(&self.base_url, &self.email, &self.password);
+                    self.cron_status = cron::get_status();
+                }
                 self.screen = Screen::Main;
             }
             WorkerEvent::LoginErr(err) => {
@@ -563,17 +571,25 @@ impl App {
             return;
         }
 
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('u') {
+            match self.login_field {
+                LoginField::BaseUrl => self.base_url.clear(),
+                LoginField::Email => self.email.clear(),
+                LoginField::Password => self.password.clear(),
+                LoginField::RememberCreds | LoginField::Submit => {}
+            }
+            return;
+        }
+
         match key.code {
             KeyCode::Esc => self.should_quit = true,
             KeyCode::Tab | KeyCode::Down => self.login_field = self.login_field.next(),
             KeyCode::BackTab | KeyCode::Up => self.login_field = self.login_field.prev(),
-            KeyCode::Enter => {
-                if self.login_field == LoginField::Submit || self.login_field == LoginField::Password {
-                    self.start_login();
-                } else {
-                    self.login_field = self.login_field.next();
-                }
-            }
+            KeyCode::Enter => match self.login_field {
+                LoginField::Submit | LoginField::Password => self.start_login(),
+                LoginField::RememberCreds => self.remember_creds = !self.remember_creds,
+                _ => self.login_field = self.login_field.next(),
+            },
             KeyCode::Backspace => match self.login_field {
                 LoginField::BaseUrl => {
                     self.base_url.pop();
@@ -584,12 +600,17 @@ impl App {
                 LoginField::Password => {
                     self.password.pop();
                 }
-                LoginField::Submit => {}
+                LoginField::RememberCreds | LoginField::Submit => {}
             },
             KeyCode::Char(c) => match self.login_field {
                 LoginField::BaseUrl => self.base_url.push(c),
                 LoginField::Email => self.email.push(c),
                 LoginField::Password => self.password.push(c),
+                LoginField::RememberCreds => {
+                    if c == ' ' {
+                        self.remember_creds = !self.remember_creds;
+                    }
+                }
                 LoginField::Submit => {
                     if c == 'q' {
                         self.should_quit = true;
@@ -629,6 +650,15 @@ impl App {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('r') {
             if !self.busy {
                 self.start_refresh();
+            }
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('l') {
+            if !self.busy {
+                self.screen = Screen::Login;
+                self.login_field = LoginField::Email;
+                self.login_error = None;
+                self.status_banner = "Switch account or update credentials.".to_string();
             }
             return;
         }
@@ -1296,7 +1326,7 @@ mod tests {
 
     #[test]
     fn date_range_weekends_filter() {
-        let mut app = App::new();
+        let mut app = App::new(true);
         app.start_date = "2026-12-18".into(); // Fri
         app.end_date = "2026-12-21".into(); // Mon
         app.day_filter = DayFilter::WeekendsOnly;
@@ -1311,7 +1341,7 @@ mod tests {
 
     #[test]
     fn single_span_mode_produces_one_pass() {
-        let mut app = App::new();
+        let mut app = App::new(true);
         app.start_date = "2026-12-19".into();
         app.end_date = "2026-12-21".into();
         app.apply_mode = ApplyMode::SingleSpan;

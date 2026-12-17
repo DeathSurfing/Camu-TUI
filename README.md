@@ -9,11 +9,11 @@ Rust terminal UI to apply and parent-approve MyCamu (`student.camu.in`) gate pas
 - **Existing passes (`[F2] Passes`)** — browse recent gate passes, approve pending passes (`a`), cancel active passes (`c` + `y`), and refresh (`r`).
 - **Weekly cron toggle (`[F3] Cron`)** — enable/disable a `crontab` job (`0 14 * * 4`, every Thursday at 2:00 PM IST) that applies and parent-approves the entire following week (Fri–Thu, 7 days), sync settings from the form (`s`), run a live dry-run (`x`), and inspect `~/.config/camu-gatepass-tui/cron.log`.
 
-## Build & Run
+## Install & Run
 
 ```bash
-cargo build --release
-./target/release/camu-gatepass-tui
+cargo install --path .
+camu
 ```
 
 Credentials can be entered in the TUI login screen, loaded from `.env` (see `.env.example`), or loaded automatically from `~/.config/camu-gatepass-tui/cron.env` (`0600` permissions) once cron is enabled.
@@ -21,10 +21,10 @@ Credentials can be entered in the TUI login screen, loaded from `.env` (see `.en
 ## Headless CLI flags
 
 ```bash
-./target/release/camu-gatepass-tui --cron-status
-./target/release/camu-gatepass-tui --cron-enable
-./target/release/camu-gatepass-tui --cron-disable
-./target/release/camu-gatepass-tui --run-weekly --dry-run
-./target/release/camu-gatepass-tui --run-weekly
-./target/release/camu-gatepass-tui --check-auth
+camu --cron-status
+camu --cron-enable
+camu --cron-disable
+camu --run-weekly --dry-run
+camu --run-weekly
+camu --check-auth
 ```

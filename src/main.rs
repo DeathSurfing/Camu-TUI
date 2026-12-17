@@ -101,6 +101,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    let force_login = args.iter().any(|a| a == "--login");
+
     install_panic_hook();
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -108,15 +110,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let res = run_loop(&mut terminal);
+    let res = run_loop(&mut terminal, force_login);
 
     restore_terminal(&mut terminal)?;
     res?;
     Ok(())
 }
 
-fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
-    let mut app = App::new();
+fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, force_login: bool) -> io::Result<()> {
+    let mut app = App::new(force_login);
 
     while !app.should_quit {
         app.on_tick();

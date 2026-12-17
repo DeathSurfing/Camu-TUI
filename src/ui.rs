@@ -17,11 +17,11 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
 fn draw_login(frame: &mut Frame, app: &App) {
     let area = frame.area();
-    let popup = centered_rect(64, 18, area);
+    let popup = centered_rect(66, 20, area);
     frame.render_widget(Clear, popup);
 
     let outer = Block::default()
-        .title(" MyCamu Gate Pass TUI — Parent Sign In ")
+        .title(" Camu TUI — Parent Sign In ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
     let inner = outer.inner(popup);
@@ -35,12 +35,13 @@ fn draw_login(frame: &mut Frame, app: &App) {
             Constraint::Length(3), // Base URL
             Constraint::Length(3), // Email
             Constraint::Length(3), // Password
+            Constraint::Length(1), // Remember checkbox
             Constraint::Length(2), // Button
             Constraint::Min(2),    // Error / status
         ])
         .split(inner);
 
-    let intro = Paragraph::new("Sign in with your MyCamu parent account to apply & auto-approve gate passes.")
+    let intro = Paragraph::new("Enter your MyCamu parent email & password (or press Enter if pre-filled).")
         .style(Style::default().fg(Color::Gray))
         .wrap(Wrap { trim: true });
     frame.render_widget(intro, chunks[0]);
@@ -70,6 +71,18 @@ fn draw_login(frame: &mut Frame, app: &App) {
         true,
     );
 
+    let remember_text = if app.remember_creds {
+        "[x] Remember credentials (0600 ~/.config/camu-gatepass-tui/cron.env)"
+    } else {
+        "[ ] Do not save credentials to disk"
+    };
+    let remember_style = if app.login_field == LoginField::RememberCreds {
+        Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+    frame.render_widget(Paragraph::new(remember_text).style(remember_style), chunks[4]);
+
     let btn_text = if app.busy {
         format!(" {} Signing in... ", SPINNER[app.spinner_tick % SPINNER.len()])
     } else {
@@ -81,17 +94,17 @@ fn draw_login(frame: &mut Frame, app: &App) {
         Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
     };
     let btn = Paragraph::new(btn_text).alignment(Alignment::Center).style(btn_style);
-    frame.render_widget(btn, chunks[4]);
+    frame.render_widget(btn, chunks[5]);
 
     let status_line = if let Some(err) = &app.login_error {
         Line::from(Span::styled(err.clone(), Style::default().fg(Color::Red)))
     } else {
         Line::from(Span::styled(
-            "Tab/↑↓: move  •  Enter: sign in  •  Esc/Ctrl+C: quit  •  Tip: set CAMU_EMAIL/CAMU_PASSWORD in .env",
+            "Tab/↑↓: move • Ctrl+U: clear field • Space: toggle • Enter: sign in • Esc/Ctrl+C: quit",
             Style::default().fg(Color::DarkGray),
         ))
     };
-    frame.render_widget(Paragraph::new(status_line).wrap(Wrap { trim: true }), chunks[5]);
+    frame.render_widget(Paragraph::new(status_line).wrap(Wrap { trim: true }), chunks[6]);
 }
 
 fn draw_main(frame: &mut Frame, app: &App) {
@@ -625,13 +638,13 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
 
     let keys = match app.tab {
         MainTab::ApplyRange => {
-            "↑/↓: field • ←/→: change value / step date • Ctrl+S: submit batch • F1/F2/F3: tabs • Ctrl+R: refresh • Esc: quit"
+            "↑/↓: field • ←/→: value/date • Ctrl+S: submit • F1/F2/F3: tabs • Ctrl+L: login • Ctrl+R: refresh • Esc: quit"
         }
         MainTab::ExistingPasses => {
-            "↑/↓ or j/k: select • a: approve • c: cancel • r: refresh • F1/F2/F3 or 1/2/3: tabs • q/Esc: quit"
+            "↑/↓ or j/k: select • a: approve • c: cancel • r: refresh • Ctrl+L: login • F1/F2/F3 or 1/2/3: tabs • q: quit"
         }
         MainTab::WeeklyCron => {
-            "Space/Enter/t: toggle cron ON/OFF • s: sync form settings • x: dry-run • r: reload • F1/F2/F3 or 1/2/3: tabs • q: quit"
+            "Space/Enter/t: toggle cron • s: sync form • x: dry-run • r: reload • Ctrl+L: login • F1/F2/F3: tabs • q: quit"
         }
     };
     frame.render_widget(
