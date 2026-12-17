@@ -1,0 +1,589 @@
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use chrono::{Local, NaiveDate, NaiveTime};
+use reqwest::blocking::Client;
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, ORIGIN, REFERER};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::time::Duration;
+
+pub const DEFAULT_BASE_URL: &str = "https://student.camu.in";
+
+#[derive(Debug, Clone)]
+pub struct SessionContext {
+    pub stu_id: String,
+    pub in_id: String,
+    pub user_id: String,
+    pub student_name: String,
+    pub user_type: String,
+    pub tz_offset: i32,
+    pub hstle_req: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct GatepassType {
+    #[serde(rename = "passCd", default)]
+    pub pass_cd: String,
+    #[serde(default)]
+    pub code: String,
+    #[serde(rename = "isStuNVsb", default)]
+    pub is_stu_nvsb: bool,
+    #[serde(rename = "isPrtA", default)]
+    pub is_prt_a: bool,
+    #[serde(rename = "isWdnA", default)]
+    pub is_wdn_a: bool,
+    #[serde(rename = "isPfWA", default)]
+    pub is_pfw_a: bool,
+    #[serde(rename = "iSDPss", default)]
+    pub same_day_only: bool,
+    #[serde(rename = "isManDoc", default)]
+    pub doc_required: bool,
+    #[serde(rename = "enblTm", default)]
+    pub enbl_tm: bool,
+    #[serde(rename = "frTm", default)]
+    pub fr_tm: String,
+    #[serde(rename = "toTm", default)]
+    pub to_tm: String,
+}
+
+impl GatepassType {
+    pub fn display_name(&self) -> &str {
+        if !self.code.is_empty() {
+            &self.code
+        } else {
+            &self.pass_cd
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+pub struct GatepassRecord {
+    #[serde(rename = "_id", default)]
+    pub id: String,
+    #[serde(rename = "isGatepass", default)]
+    pub is_gatepass: bool,
+    #[serde(default)]
+    pub frdt: String,
+    #[serde(default)]
+    pub todt: String,
+    #[serde(default)]
+    pub rson: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(rename = "prntAp", default)]
+    pub prnt_ap: String,
+    #[serde(rename = "stfAp", default)]
+    pub stf_ap: String,
+    #[serde(rename = "passTyNme", default)]
+    pub pass_ty_nme: String,
+    #[serde(rename = "passTyCode", default)]
+    pub pass_ty_code: String,
+    #[serde(rename = "CrAt", default)]
+    pub cr_at: String,
+    #[serde(rename = "isPrtA", default)]
+    pub is_prt_a: bool,
+    #[serde(rename = "isWdnA", default)]
+    pub is_wdn_a: bool,
+    #[serde(rename = "isPfWA", default)]
+    pub is_pfw_a: bool,
+}
+
+impl GatepassRecord {
+    pub fn from_date_prefix(&self) -> Option<&str> {
+        self.frdt.get(..10)
+    }
+
+    pub fn is_active(&self) -> bool {
+        !matches!(self.status.as_str(), "CNCL" | "REJ" | "EXP")
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GatepassApplyPayload {
+    #[serde(rename = "PerTy")]
+    pub per_ty: String,
+    #[serde(rename = "PerId")]
+    pub per_id: String,
+    #[serde(rename = "PerNm")]
+    pub per_nm: String,
+    #[serde(rename = "InId")]
+    pub in_id: String,
+    #[serde(rename = "HstleReq")]
+    pub hstle_req: String,
+    #[serde(rename = "LvTy")]
+    pub lv_ty: String,
+    #[serde(rename = "Rson")]
+    pub rson_leave: String,
+    #[serde(rename = "PtAb")]
+    pub pt_ab: String,
+    #[serde(rename = "Sson")]
+    pub sson: String,
+    #[serde(rename = "FrDt")]
+    pub fr_dt: String,
+    #[serde(rename = "ToDt")]
+    pub to_dt: String,
+    pub periods: Vec<String>,
+    #[serde(rename = "Attachments")]
+    pub attachments: Vec<Value>,
+    #[serde(rename = "GateOutPass")]
+    pub gate_out_pass: bool,
+    #[serde(rename = "passTy")]
+    pub pass_ty: String,
+    #[serde(rename = "loggedInId")]
+    pub logged_in_id: String,
+    pub frdt: String,
+    pub todt: String,
+    pub rson: String,
+    pub atcmnt: Vec<Value>,
+    #[serde(rename = "timezoneOffSet")]
+    pub timezone_offset: i32,
+    #[serde(rename = "Type", skip_serializing_if = "Option::is_none")]
+    pub user_type: Option<String>,
+    #[serde(rename = "stuId", skip_serializing_if = "Option::is_none")]
+    pub stu_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CamuClient {
+    base_url: String,
+    http: Client,
+    api_key: Option<String>,
+    tz_offset: i32,
+}
+
+impl CamuClient {
+    pub fn new(base_url: &str) -> Result<Self, String> {
+        let http = Client::builder()
+            .cookie_store(true)
+            .timeout(Duration::from_secs(30))
+            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
+            .build()
+            .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
+
+        let tz_offset = Local::now().offset().local_minus_utc() / 60;
+
+        Ok(Self {
+            base_url: base_url.trim().trim_end_matches('/').to_string(),
+            http,
+            api_key: None,
+            tz_offset,
+        })
+    }
+
+    fn build_headers(&self) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json, text/plain, */*"));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(HeaderName::from_static("appversion"), HeaderValue::from_static("v2"));
+        if let Ok(val) = HeaderValue::from_str(&self.tz_offset.to_string()) {
+            headers.insert(HeaderName::from_static("clienttzofst"), val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&self.base_url) {
+            headers.insert(ORIGIN, val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&format!("{}/v2/leaveManagement", self.base_url)) {
+            headers.insert(REFERER, val);
+        }
+        if let Some(ref key) = self.api_key
+            && let Ok(val) = HeaderValue::from_str(key)
+        {
+            headers.insert(HeaderName::from_static("api-key"), val);
+        }
+        headers
+    }
+
+    fn get_output(&self, path: &str) -> Result<Value, String> {
+        let url = format!("{}{}", self.base_url, path);
+        let resp = self
+            .http
+            .get(&url)
+            .headers(self.build_headers())
+            .send()
+            .map_err(|e| format!("GET {path} failed: {e}"))?;
+        let status = resp.status();
+        let text = resp.text().map_err(|e| format!("Failed reading response body: {e}"))?;
+        if !status.is_success() {
+            return Err(format!("HTTP {} on GET {path}: {text}", status.as_u16()));
+        }
+        let parsed: Value =
+            serde_json::from_str(&text).map_err(|e| format!("Invalid JSON from GET {path}: {e}"))?;
+        Ok(parsed.get("output").cloned().unwrap_or(parsed))
+    }
+
+    fn post_output(&self, path: &str, body: &Value) -> Result<Value, String> {
+        let url = format!("{}{}", self.base_url, path);
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.build_headers())
+            .json(body)
+            .send()
+            .map_err(|e| format!("POST {path} failed: {e}"))?;
+        let status = resp.status();
+        let text = resp.text().map_err(|e| format!("Failed reading response body: {e}"))?;
+        if !status.is_success() {
+            return Err(format!("HTTP {} on POST {path}: {text}", status.as_u16()));
+        }
+        let parsed: Value =
+            serde_json::from_str(&text).map_err(|e| format!("Invalid JSON from POST {path}: {e}"))?;
+        Ok(parsed.get("output").cloned().unwrap_or(parsed))
+    }
+
+    pub fn login(&mut self, email: &str, password: &str) -> Result<SessionContext, String> {
+        let body = json!({
+            "dtype": "M",
+            "Email": B64.encode(email.trim().as_bytes()),
+            "pwd": B64.encode(password.as_bytes()),
+            "isEncr": true
+        });
+        let output = self.post_output("/login/validate", &body)?;
+        if let Some(errs) = output.get("errors").filter(|v| !v.is_null()) {
+            return Err(format!("Login failed: {errs}"));
+        }
+        let data = output
+            .get("data")
+            .ok_or_else(|| format!("Unexpected login response: {output}"))?;
+
+        if let Some(code) = data.get("code").and_then(Value::as_str) {
+            match code {
+                "INVALID_CRED" | "INCRT_CRD" => return Err("Invalid email or password.".to_string()),
+                "ACC_LOCKED" => return Err("Account is temporarily locked. Try again later.".to_string()),
+                "LGN_MTHD_NT_ALWD" => {
+                    let msg = data.get("message").and_then(Value::as_str).unwrap_or("Login method not allowed.");
+                    return Err(msg.to_string());
+                }
+                "MFA_REQUIRED" | "MFA_SETUP_REQUIRED" => {
+                    return Err(format!("Account requires TOTP MFA ({code})."));
+                }
+                _ => {}
+            }
+        }
+
+        let login_details = data
+            .get("logindetails")
+            .ok_or_else(|| "Login failed: missing logindetails (check email/password).".to_string())?;
+
+        if login_details.get("enblMfa").and_then(Value::as_bool).unwrap_or(false)
+            && login_details.get("portalMfa").and_then(Value::as_bool).unwrap_or(false)
+        {
+            return Err("Account has portal OTP MFA enabled.".to_string());
+        }
+
+        if let Some(token) = login_details.get("t").and_then(Value::as_str)
+            && !token.is_empty()
+        {
+            self.api_key = Some(token.to_string());
+        }
+
+        let prog = data
+            .get("progressionData")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .ok_or_else(|| "Login succeeded, but no progressionData was returned.".to_string())?;
+
+        let stu_id = prog
+            .get("StuID")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Missing StuID in progressionData.".to_string())?
+            .to_string();
+        let in_id = prog
+            .get("InId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Missing InId in progressionData.".to_string())?
+            .to_string();
+        let user_id = login_details
+            .get("_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Missing _id in logindetails.".to_string())?
+            .to_string();
+        let user_type = login_details
+            .get("Type")
+            .and_then(Value::as_str)
+            .unwrap_or("student")
+            .to_string();
+        let fna = prog.get("FNa").and_then(Value::as_str).unwrap_or("").trim();
+        let lna = prog.get("LNa").and_then(Value::as_str).unwrap_or("").trim();
+        let student_name = format!("{fna} {lna}").trim().to_string();
+
+        if let Some(tz) = prog.get("tzOfst").and_then(Value::as_i64) {
+            self.tz_offset = tz as i32;
+        }
+
+        let detail = self.get_student_detail(&stu_id).unwrap_or(Value::Null);
+        let hstle_req = detail
+            .get("HstleReq")
+            .and_then(Value::as_str)
+            .unwrap_or("true")
+            .to_string();
+
+        Ok(SessionContext {
+            stu_id,
+            in_id,
+            user_id,
+            student_name,
+            user_type,
+            tz_offset: self.tz_offset,
+            hstle_req,
+        })
+    }
+
+    pub fn get_student_detail(&self, stu_id: &str) -> Result<Value, String> {
+        let output = self.get_output(&format!("/api/getStudentDetailById/{stu_id}"))?;
+        if let Some(errs) = output.get("errors").filter(|v| !v.is_null()) {
+            return Err(format!("getStudentDetailById failed: {errs}"));
+        }
+        Ok(output.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    pub fn get_gatepass_types(&self) -> Result<Vec<GatepassType>, String> {
+        let output = self.post_output("/api/gatepasses/fetch-gatepasses-types", &json!({}))?;
+        if let Some(errs) = output.get("errors").filter(|v| !v.is_null()) {
+            return Err(format!("fetch-gatepasses-types failed: {errs}"));
+        }
+        let gtypes_val = output
+            .get("data")
+            .and_then(|d| d.get("gTypes"))
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let gtypes: Vec<GatepassType> = serde_json::from_value(gtypes_val)
+            .map_err(|e| format!("Failed parsing gate pass types: {e}"))?;
+        Ok(gtypes.into_iter().filter(|g| !g.is_stu_nvsb).collect())
+    }
+
+    pub fn list_gatepasses(&self, stu_id: &str) -> Result<Vec<GatepassRecord>, String> {
+        let output = self.post_output(
+            "/api/Leave/getAllleave/",
+            &json!({ "StuID": stu_id, "isFrmReact": true }),
+        )?;
+        if let Some(errs) = output.get("errors").filter(|v| !v.is_null()) {
+            return Err(format!("getAllleave failed: {errs}"));
+        }
+        let list_val = output.get("data").cloned().unwrap_or_else(|| json!([]));
+        let all: Vec<GatepassRecord> = serde_json::from_value(list_val)
+            .map_err(|e| format!("Failed parsing leave/gatepass records: {e}"))?;
+        Ok(all.into_iter().filter(|r| r.is_gatepass).collect())
+    }
+
+    pub fn create_gatepass(&self, payload: &GatepassApplyPayload) -> Result<Value, String> {
+        let val = serde_json::to_value(payload).map_err(|e| format!("Serialize error: {e}"))?;
+        let output = self.post_output("/api/Leave/crtLv", &val)?;
+        if let Some(errs) = output.get("errors").filter(|v| !v.is_null()) {
+            return Err(format!("Server error: {errs}"));
+        }
+        let data = output.get("data").cloned().unwrap_or(Value::Null);
+        let code = data.get("code").and_then(Value::as_str);
+        let has_id = data.get("_id").and_then(Value::as_str).is_some();
+
+        if code == Some("ONLY_GATEPASS_CRTD") || has_id {
+            return Ok(data);
+        }
+        if let Some(c) = code {
+            return Err(format!("{c}: {}", map_error_code(c)));
+        }
+        Err(format!("Unexpected response from crtLv: {output}"))
+    }
+
+    pub fn approve_gatepass(&self, ctx: &SessionContext, gatepass_id: &str) -> Result<String, String> {
+        let body = json!({
+            "id": gatepass_id,
+            "roll": ctx.user_type,
+            "action": "Approve",
+            "PerId": ctx.stu_id,
+            "loggedInId": ctx.user_id,
+        });
+        let output = self.post_output("/api/gatepasses/change-gatepasses-status", &body)?;
+        if let Some(errs) = output.get("errors").filter(|v| !v.is_null()) {
+            return Err(format!("Approval failed: {errs}"));
+        }
+        let data = output.get("data").unwrap_or(&output);
+        if let Some(code) = data.get("code").and_then(Value::as_str) {
+            if code == "STATUS_UPDTD_SUCC" {
+                return Ok("APPRVD".to_string());
+            }
+            return Err(format!("{code}: {}", map_error_code(code)));
+        }
+        Err(format!("Unexpected approval response: {output}"))
+    }
+
+    pub fn cancel_gatepass(&self, gatepass_id: &str) -> Result<(), String> {
+        let output = self.get_output(&format!("/api/gatepasses/cancelstatus/{gatepass_id}"))?;
+        if let Some(errs) = output.get("errors").filter(|v| !v.is_null()) {
+            return Err(format!("Cancel failed: {errs}"));
+        }
+        Ok(())
+    }
+}
+
+pub fn map_error_code(code: &str) -> &'static str {
+    match code {
+        "DAY_IS_HOLIDAY" => "Cannot apply on a holiday.",
+        "SUSPEND_STUDENT" => "Student is suspended.",
+        "LV_NEEDED" => "Leave must be applied for these dates first.",
+        "DUP_GATEPASS_EXISTS" => "Duplicate gate pass already exists for this date/time.",
+        "STUD_HLD_IN_CLR" => "Student is on hold for clearance.",
+        "WRONG_TIME_RANGE" => "Outside allowed time range for this pass type.",
+        "NOT_WITHIN_TIME" => "Timing does not match allowed period timing.",
+        "LEAVE_MISSING_ON_WORKING_DAY" => "Leave is required on a working day.",
+        "LEAVE_CANNOT_BE_APPLIED_ATTENDANCE_PRESENT" => "Attendance is already marked present.",
+        "CONFIG_DAYS_CROSSED" => "Date is beyond the configured booking limit.",
+        "TYPENOT_FOUND" => "Gate pass type not found.",
+        "DUPLICATE_STATUS" => "Gate pass status already updated.",
+        "DAYSCHOLAR_STUDENT" => "Student is a day scholar; cannot approve gate pass.",
+        _ => "Request rejected by MyCamu.",
+    }
+}
+
+pub fn build_payload(
+    ctx: &SessionContext,
+    pass_cd: &str,
+    frdt_iso: String,
+    todt_iso: String,
+    reason: &str,
+) -> GatepassApplyPayload {
+    let is_parent = ctx.user_type == "parent";
+    GatepassApplyPayload {
+        per_ty: "Student".to_string(),
+        per_id: ctx.stu_id.clone(),
+        per_nm: ctx.student_name.clone(),
+        in_id: ctx.in_id.clone(),
+        hstle_req: ctx.hstle_req.clone(),
+        lv_ty: String::new(),
+        rson_leave: String::new(),
+        pt_ab: String::new(),
+        sson: String::new(),
+        fr_dt: String::new(),
+        to_dt: String::new(),
+        periods: Vec::new(),
+        attachments: Vec::new(),
+        gate_out_pass: true,
+        pass_ty: pass_cd.to_string(),
+        logged_in_id: ctx.user_id.clone(),
+        frdt: frdt_iso,
+        todt: todt_iso,
+        rson: reason.to_string(),
+        atcmnt: Vec::new(),
+        timezone_offset: ctx.tz_offset,
+        user_type: is_parent.then(|| ctx.user_type.clone()),
+        stu_id: is_parent.then(|| ctx.stu_id.clone()),
+    }
+}
+
+pub fn find_new_gatepass_id(
+    crt_data: &Value,
+    records_after: &[GatepassRecord],
+    existing_ids: &HashSet<String>,
+    frdt_iso: &str,
+    todt_iso: &str,
+    reason: &str,
+) -> Option<String> {
+    if let Some(id) = crt_data.get("_id").and_then(Value::as_str) {
+        return Some(id.to_string());
+    }
+    if let Some(id) = crt_data
+        .get("gatepass")
+        .and_then(|g| g.get("_id"))
+        .and_then(Value::as_str)
+    {
+        return Some(id.to_string());
+    }
+
+    let fr_prefix = frdt_iso.get(..16).unwrap_or(frdt_iso);
+    let to_prefix = todt_iso.get(..16).unwrap_or(todt_iso);
+    let reason_trimmed = reason.trim();
+
+    let mut new_only: Vec<&GatepassRecord> = records_after
+        .iter()
+        .filter(|r| r.is_gatepass && !r.id.is_empty() && !existing_ids.contains(&r.id))
+        .collect();
+    new_only.sort_by(|a, b| b.cr_at.cmp(&a.cr_at));
+
+    if let Some(found) = new_only.iter().find(|r| {
+        r.frdt.starts_with(fr_prefix) && r.todt.starts_with(to_prefix) && r.rson.trim() == reason_trimmed
+    }) {
+        return Some(found.id.clone());
+    }
+    if let Some(first) = new_only.first() {
+        return Some(first.id.clone());
+    }
+
+    let mut fallback: Vec<&GatepassRecord> = records_after
+        .iter()
+        .filter(|r| {
+            r.is_gatepass
+                && !r.id.is_empty()
+                && r.frdt.starts_with(fr_prefix)
+                && r.todt.starts_with(to_prefix)
+                && r.rson.trim() == reason_trimmed
+        })
+        .collect();
+    fallback.sort_by(|a, b| b.cr_at.cmp(&a.cr_at));
+    fallback.first().map(|r| r.id.clone())
+}
+
+pub fn parse_flexible_date(input: &str) -> Result<NaiveDate, String> {
+    let s = input.trim();
+    for fmt in ["%Y-%m-%d", "%d-%b-%Y", "%d-%B-%Y", "%d-%m-%Y", "%d/%m/%Y"] {
+        if let Ok(d) = NaiveDate::parse_from_str(s, fmt) {
+            return Ok(d);
+        }
+    }
+    Err(format!("Invalid date '{s}' (use YYYY-MM-DD or DD-Mon-YYYY)"))
+}
+
+pub fn parse_flexible_time(input: &str) -> Result<NaiveTime, String> {
+    let normalized = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    for fmt in ["%I:%M %p", "%I:%M%p", "%H:%M", "%H:%M:%S"] {
+        if let Ok(t) = NaiveTime::parse_from_str(&normalized, fmt) {
+            return Ok(t);
+        }
+    }
+    Err(format!("Invalid time '{input}' (use e.g. '1:00 AM' or '23:00')"))
+}
+
+/// Formats date + local wall-clock time as MyCamu's literal-Z ISO timestamp
+/// (`moment(str).utcOffset(0, true).format()`).
+pub fn format_camu_iso(date: NaiveDate, time: NaiveTime) -> String {
+    format!("{}T{}Z", date.format("%Y-%m-%d"), time.format("%H:%M:00"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_dates_and_times_to_camu_iso() {
+        let d = parse_flexible_date("19-Dec-2026").unwrap();
+        let t1 = parse_flexible_time("1:00 AM").unwrap();
+        let t2 = parse_flexible_time("11:00 PM").unwrap();
+        assert_eq!(format_camu_iso(d, t1), "2026-12-19T01:00:00Z");
+        assert_eq!(format_camu_iso(d, t2), "2026-12-19T23:00:00Z");
+    }
+
+    #[test]
+    fn builds_parent_payload_correctly() {
+        let ctx = SessionContext {
+            stu_id: "S1".into(),
+            in_id: "I1".into(),
+            user_id: "P1".into(),
+            student_name: "Jane Doe".into(),
+            user_type: "parent".into(),
+            tz_offset: 330,
+            hstle_req: "true".into(),
+        };
+        let p = build_payload(
+            &ctx,
+            "WEEK_END_PASS",
+            "2026-12-19T01:00:00Z".into(),
+            "2026-12-19T23:00:00Z".into(),
+            "outing",
+        );
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["Type"], "parent");
+        assert_eq!(v["stuId"], "S1");
+        assert_eq!(v["passTy"], "WEEK_END_PASS");
+        assert_eq!(v["GateOutPass"], true);
+        assert_eq!(v["timezoneOffSet"], 330);
+    }
+}
