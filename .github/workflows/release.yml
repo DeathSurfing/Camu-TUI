@@ -1,0 +1,185 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.6.0). Empty = v<version from Cargo.toml>."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN: camu
+
+jobs:
+  check:
+    name: Test & clippy
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve tag
+        id: tag
+        shell: bash
+        run: |
+          crate_version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="${{ inputs.tag }}"
+            tag="${tag:-v${crate_version}}"
+          fi
+          version="${tag#v}"
+          if [ "${version}" != "${crate_version}" ]; then
+            echo "::error::Tag ${tag} does not match Cargo.toml version ${crate_version}"
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo test
+        run: cargo test --locked
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+          # Cross-compiled on the Apple Silicon runner: fast, free and always available.
+          - target: x86_64-apple-darwin
+            os: macos-14
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: cargo build --release
+        run: cargo build --release --locked --target "$TARGET"
+
+      - name: Smoke test
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          "target/${TARGET}/release/${BIN}" --version
+          "target/${TARGET}/release/${BIN}" completions zsh > /dev/null
+
+      - name: Package
+        shell: bash
+        run: |
+          name="camu-${TAG}-${TARGET}"
+          mkdir -p "dist/${name}"
+          cp "target/${TARGET}/release/${BIN}" README.md LICENSE "dist/${name}/"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: camu-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: GitHub release & Homebrew formula
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      VERSION: ${{ needs.check.outputs.version }}
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: camu-*
+          path: dist
+          merge-multiple: true
+
+      - name: SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum camu-*.tar.gz | tee SHA256SUMS.txt
+
+      - name: Generate Formula/camu.rb
+        shell: bash
+        run: |
+          cp Formula/camu.rb dist/camu.rb
+          sed -E -i "s/^  version \"[^\"]*\"/  version \"${VERSION}\"/" dist/camu.rb
+          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu; do
+            sha="$(awk -v f="camu-${TAG}-${target}.tar.gz" '$2 == f { print $1 }' dist/SHA256SUMS.txt)"
+            if [ -z "${sha}" ]; then
+              echo "::error::No checksum for ${target}"
+              exit 1
+            fi
+            sed -E -i "s/sha256 \"[0-9a-f]{64}\" # ${target}$/sha256 \"${sha}\" # ${target}/" dist/camu.rb
+            grep -q "sha256 \"${sha}\" # ${target}" dist/camu.rb
+          done
+          cat dist/camu.rb
+
+      - name: Create / update the GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: camu ${{ env.TAG }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/camu-*.tar.gz
+            dist/SHA256SUMS.txt
+            dist/camu.rb
+
+      - name: Push the formula to DeathSurfing/homebrew-tap
+        if: env.HOMEBREW_TAP_TOKEN != ''
+        shell: bash
+        run: |
+          git clone --depth 1 "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/DeathSurfing/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp dist/camu.rb tap/Formula/camu.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/camu.rb
+          if git diff --cached --quiet; then
+            echo "Formula already up to date."
+          else
+            git commit -m "camu ${VERSION}"
+            git push
+          fi
+
+      - name: Skip the tap (no HOMEBREW_TAP_TOKEN)
+        if: env.HOMEBREW_TAP_TOKEN == ''
+        run: echo "::notice::HOMEBREW_TAP_TOKEN is not set; skipped pushing Formula/camu.rb to DeathSurfing/homebrew-tap (it is attached to the release)."

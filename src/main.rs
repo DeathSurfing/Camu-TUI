@@ -2,7 +2,9 @@ mod academics;
 mod api;
 mod app;
 mod bar;
+mod cache;
 mod clipboard;
+mod completions;
 mod config;
 mod cron;
 mod hitmap;
@@ -10,6 +12,7 @@ mod leave;
 mod palette;
 mod theme;
 mod ui;
+mod update;
 
 use app::App;
 use crossterm::event::{
@@ -24,6 +27,19 @@ use std::io;
 use std::time::Duration;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+
+    // Offline, credential-free commands first: no .env / session files are touched.
+    match args.get(1).map(String::as_str) {
+        Some("--version" | "-V") => {
+            println!("camu {}", update::CURRENT_VERSION);
+            return Ok(());
+        }
+        Some("completions") => std::process::exit(completions::run_cli(&args[2..])),
+        Some("update") => std::process::exit(update::run_cli(&args[2..])),
+        _ => {}
+    }
+
     // Load .env from current dir, next to executable, or ~/.config/camu-gatepass-tui/cron.env
     let _ = dotenvy::dotenv();
     if let Ok(exe) = std::env::current_exe()
@@ -36,8 +52,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let _ = dotenvy::from_path(creds);
     }
-
-    let args: Vec<String> = std::env::args().collect();
 
     // Status-bar feed: always one quick line (or JSON / SwiftBar), never a crash.
     if bar::is_invocation(&args) {
@@ -176,11 +190,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let res = run_loop(&mut terminal, force_login);
 
     restore_terminal(&mut terminal)?;
-    res?;
+    // "Update camu-tui" from the command palette: upgrade once the terminal is back to normal.
+    if let Some(latest) = res? {
+        std::process::exit(update::install(&latest));
+    }
     Ok(())
 }
 
-fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, force_login: bool) -> io::Result<()> {
+/// Runs the TUI; returns the version to upgrade to when the user picked "Update camu-tui".
+fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, force_login: bool) -> io::Result<Option<String>> {
     let mut app = App::new(force_login);
 
     while !app.should_quit {
@@ -204,7 +222,7 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, force_login: 
             }
         }
     }
-    Ok(())
+    Ok(app.update_on_exit.take())
 }
 
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
@@ -228,6 +246,29 @@ const HELP: &str = "camu — MyCamu gate passes, leave / OD, timetable and atten
 USAGE
   camu                      open the TUI (uses saved defaults from ~/.config/camu-gatepass-tui/config.json)
   camu --login              open the TUI on the sign-in screen
+  camu update [--check]     upgrade camu (brew upgrade camu, or cargo install camu-tui --locked);
+                            --check only reports whether a newer version is on crates.io
+  camu completions SHELL    print a zsh | bash | fish completion script
+  camu -V, --version        print the version
+
+OFFLINE-FIRST CACHE
+  The last data seen (passes, leaves, leave types, attendance + logs, the last 14 days and 4 weeks
+  of timetables) is kept in ~/.config/camu-gatepass-tui/cache.json (0600, per account & portal).
+  With a saved session, camu opens on it instantly — even offline — and refreshes in the background:
+    ⠋ cached 8m ago             refreshing; the tag disappears once live data arrives
+    offline · cached 8m ago     MyCamu unreachable / rate-limited; r or ctrl+r retries
+  Command palette: Refresh all data · Clear local cache.
+
+UPDATES
+  The TUI checks crates.io at most once a day in the background (update-check.json) and shows
+  `v0.6.0 available` in the top bar; the palette's `Update camu-tui` upgrades on exit.
+  Set CAMU_NO_UPDATE_CHECK=1 to turn the check off.
+
+SHELL COMPLETIONS
+  zsh:   eval \"$(camu completions zsh)\"       (add to ~/.zshrc)
+  bash:  eval \"$(camu completions bash)\"      (add to ~/.bashrc)
+  fish:  camu completions fish > ~/.config/fish/completions/camu.fish
+  Homebrew installs all three automatically.
 
 VIEWS (1–6, F1–F6 or tab / shift+tab)
   1 Run · 2 Passes · 3 Leave · 4 Timetable · 5 Attendance · 6 Defaults      press ? in any view for its keys
@@ -236,7 +277,7 @@ COMMAND PALETTE (ctrl+p)
   Fuzzy-search every view and action: type a few letters (`tokyo`, `os att`, `cron`), ↑/↓ or tab to pick,
   ↵ runs it, esc or ctrl+p closes. Covers views, run / approve / reset dates, Apply OD · Medical · Leave,
   Day/Week and today, the cron toggle and dry run, all six themes, each attendance subject (opens its log),
-  refresh, sign in, help and quit.
+  refresh all data, clear local cache, update camu-tui (when a newer version is out), sign in, help and quit.
 
 MOUSE
   Click tabs, the CRON pill, rows, checkboxes, ‹ › / ◂ ▸ steppers, Day · Week, ▶ Run / ▶ Apply and modal
@@ -276,5 +317,6 @@ HEADLESS
   --check-auth              verify credentials or the cached session
   --set-cookie [VALUE|-]    import a browser connect.sid cookie into the cached session
                             (use when /login/validate is rate-limited; reads stdin if VALUE is omitted)
+  -V, --version             print the version
   -h, --help                show this help
 ";

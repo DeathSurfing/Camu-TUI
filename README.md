@@ -4,8 +4,17 @@ A calm terminal UI for MyCamu (`student.camu.in`): apply and parent-approve gate
 
 ## Install & Run
 
+**Homebrew** (macOS on Apple Silicon or Intel, and Linux) — shell completions included:
+
 ```bash
-cargo install camu-tui
+brew install DeathSurfing/tap/camu
+camu
+```
+
+**Cargo:**
+
+```bash
+cargo install camu-tui --locked
 camu
 ```
 
@@ -14,6 +23,33 @@ Or install from source:
 ```bash
 cargo install --path .
 camu
+```
+
+Prebuilt tarballs (`camu-vX.Y.Z-<target>.tar.gz` for `aarch64-apple-darwin`, `x86_64-apple-darwin` and `x86_64-unknown-linux-gnu`, plus `SHA256SUMS.txt`) are attached to every [GitHub release](https://github.com/DeathSurfing/Camu-TUI/releases).
+
+### Updating
+
+```bash
+camu update --check   # is there a newer version on crates.io? (changes nothing)
+camu update           # upgrade: `brew upgrade camu` for Homebrew installs, else `cargo install camu-tui --locked`
+camu --version        # camu 0.6.0
+```
+
+The TUI also checks crates.io in the background — at most once a day, cached in `~/.config/camu-gatepass-tui/update-check.json`, silently skipped when offline — and shows a subtle `↑ v0.6.0 available` tag on the top bar. The command palette then offers **Update camu-tui (v0.6.0 available)**, which quits and runs the upgrade in your normal terminal. Set `CAMU_NO_UPDATE_CHECK=1` to turn the check off.
+
+### Shell completions
+
+`camu completions zsh|bash|fish` prints a completion script covering every subcommand (`bar`, `update`, `completions`) and flag. Homebrew installs them for you; otherwise:
+
+```bash
+# zsh (~/.zshrc)
+eval "$(camu completions zsh)"
+
+# bash (~/.bashrc)
+eval "$(camu completions bash)"
+
+# fish
+camu completions fish > ~/.config/fish/completions/camu.fish
 ```
 
 ## How it works
@@ -37,7 +73,7 @@ Press **`Ctrl+P`** in any view to fuzzy-search everything the TUI can do, then p
 
 ```
 ╭ commands ────────────────────────────────────────────────────────────────╮
-│ › os                                                             6 of 30 │
+│ › os                                                             6 of 31 │
 │ ──────────────────────────────────────────────────────────────────────── │
 │ ▸  SUBJECT  Attendance: Operating Systems (70.0% · attend +6)            │
 │    VIEW     Go to Passes                                              2  │
@@ -50,7 +86,7 @@ Press **`Ctrl+P`** in any view to fuzzy-search everything the TUI can do, then p
 * `↑` / `↓` or `Tab` / `Shift+Tab` move the selection, `PgUp` / `PgDn` jump a page and `Enter` runs the command. `Esc` or `Ctrl+P` closes the palette without running anything. The query is a real text field with cursor editing, and `Cmd+V` / `Ctrl+V` paste into it.
 * The commands are rebuilt from the app's current state every time, so they are always accurate:
   * **Views:** `Go to Run`, `Go to Passes`, `Go to Leave / OD`, `Go to Timetable`, `Go to Attendance`, `Go to Defaults`.
-  * **Actions:** `Run gate pass batch`, `Approve all pending passes`, `Reset run dates to defaults`, `Apply OD` / `Apply Medical Leave` / `Apply Leave` (opens the Leave tab with that type picked and the Reason field focused), `Toggle Timetable Day / Week`, `Timetable: Jump to Today`, `Toggle weekly cron (currently ON/OFF)`, `Dry-run weekly cron`, `Refresh data`, `Sign in / Switch account`, `Toggle Help (?)` and `Quit`.
+  * **Actions:** `Run gate pass batch`, `Approve all pending passes`, `Reset run dates to defaults`, `Apply OD` / `Apply Medical Leave` / `Apply Leave` (opens the Leave tab with that type picked and the Reason field focused), `Toggle Timetable Day / Week`, `Timetable: Jump to Today`, `Toggle weekly cron (currently ON/OFF)`, `Dry-run weekly cron`, `Refresh all data`, `Clear local cache`, `Update camu-tui (vX.Y.Z available)` (only when a newer release is out), `Sign in / Switch account`, `Toggle Help (?)` and `Quit`.
   * **Themes:** all six, with the active one marked `✓ current`. Picking one recolours the TUI and saves it to `config.json`.
   * **Subjects:** once attendance has loaded, one entry per subject, such as `Attendance: Operating Systems (82.4% · can skip +3)`. Picking one switches to **5 Attendance** and opens that subject's attendance log.
 * Each row shows a category badge (`VIEW`, `ACTION`, `THEME`, `SUBJECT`) and, on the right, the key that does the same thing (`Ctrl+S`, `w`, `t` …).
@@ -257,6 +293,23 @@ All defaults live in `~/.config/camu-gatepass-tui/config.json`:
 
 The TUI and the weekly cron job (`--run-weekly`) read this same file, so changing a default in the app also changes what cron does. An older `cron.json` is migrated automatically.
 
+## Offline-first cache
+
+`camu` remembers the last data it saw from MyCamu in `~/.config/camu-gatepass-tui/cache.json` (`0600`, written atomically): pass types, leave types, gate passes, leaves & ODs, attendance and the attendance logs you opened, plus the timetables of the 14 most recent days and 4 most recent weeks. The snapshot is tagged with the portal and the student, so switching accounts or portals never shows someone else's data.
+
+When there is a saved session for your portal (and email, if one is configured) and a matching snapshot, `camu` opens straight on your data — instantly, even with no network — and reconnects in the background:
+
+```text
+ camu   1 Run  2 Pass 1  3 Leave  4 Time  5 Att  6 Def     Jane Doe   CRON OFF
+───────────────────────────────────────────────────────────── ⠋ cached 8m ago ──
+```
+
+* **`⠋ cached 8m ago`** — the data is from the cache and a refresh is running. The tag disappears as soon as live data arrives; everything on screen is then refetched quietly.
+* **`offline · cached 8m ago`** (amber) — MyCamu couldn't be reached, was rate-limited (HTTP 429) or had a server error. The cached data stays up; press `r` or `Ctrl+R` (or click the tag) to retry. Views with nothing cached say so instead of spinning.
+* Only a genuinely rejected session or wrong credentials send you back to the sign-in screen.
+
+Every piece of live data that arrives is written back to the cache. The command palette has **Refresh all data** and **Clear local cache** (deletes `cache.json`; it refills as data loads). `camu --login` skips the cache.
+
 ## Signing in
 
 The app signs in with the details in `~/.config/camu-gatepass-tui/cron.env` (saved with `0600` permissions when *Remember* is checked), with `.env` (see `.env.example`), or through the login screen (`Ctrl+L` or `camu --login`). The session cookie is cached in `session.json` (also `0600`), so `/login/validate` is called rarely.
@@ -319,5 +372,12 @@ camu --run-weekly
 camu --check-auth
 camu --set-cookie [VALUE|-]
 camu bar [--json|--swiftbar] [--ttl SECS] [--no-cache]
+camu update [--check]
+camu completions zsh|bash|fish
+camu --version
 camu --help
 ```
+
+## Releasing
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`: `cargo test` and `cargo clippy --all-targets -- -D warnings`, release builds for `aarch64-apple-darwin`, `x86_64-apple-darwin` (cross-compiled on the Apple Silicon runner) and `x86_64-unknown-linux-gnu`, `camu-vX.Y.Z-<target>.tar.gz` archives (binary + `README.md` + `LICENSE`) with `SHA256SUMS.txt` on a GitHub release, and a `Formula/camu.rb` filled in with that version and its checksums (attached to the release). If the `HOMEBREW_TAP_TOKEN` secret is set, the formula is also pushed to [`DeathSurfing/homebrew-tap`](https://github.com/DeathSurfing/homebrew-tap); without it that step is skipped.

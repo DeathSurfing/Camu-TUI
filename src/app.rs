@@ -2,6 +2,7 @@ use crate::academics::{
     AttendanceLogEntry, AttendanceSummary, DayTimetable, Highlight, LogFilter, Period, SubjectAttendance,
     WeekTimetable, week_monday,
 };
+use crate::cache::{self, Snapshot};
 use crate::clipboard;
 use crate::hitmap::{HitMap, ScrollZone, Target};
 use crate::palette::{self, CommandId, CommandPalette, PaletteItem};
@@ -18,7 +19,7 @@ use crate::cron::{self, CronStatus};
 use chrono::{Duration, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -597,6 +598,18 @@ pub enum WorkerEvent {
         email: Option<String>,
     },
     LoginErr(String),
+    /// The silent background refresh behind a cached start reconnected (same payload as `LoginOk`).
+    Reconnected {
+        client: CamuClient,
+        ctx: SessionContext,
+        types: Vec<GatepassType>,
+        book: LeaveBook,
+        email: Option<String>,
+    },
+    /// The silent background refresh failed (offline / rate-limited, or the session is gone).
+    ReconnectFailed(String),
+    /// The daily crates.io check: `Some(version)` when a newer camu is out.
+    UpdateChecked(Option<String>),
     /// `getAllleave/`: gate passes and leaves.
     RecordsLoaded(Result<LeaveBook, String>),
     BatchLog {
@@ -675,6 +688,46 @@ pub enum TtMode {
     Week,
 }
 
+/// Where the data on screen came from (the top bar's `cached` / `offline` tag).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheState {
+    /// Live data from MyCamu (or nothing yet): no tag.
+    Fresh,
+    /// Opened from `cache.json`; `refreshing` while the silent background refresh runs.
+    Cached { updated_at: i64, refreshing: bool },
+    /// The background refresh failed (offline, rate-limited, server down): cached data stays up.
+    Offline { updated_at: i64, reason: String },
+}
+
+impl CacheState {
+    /// When the cached data was saved (`None` once live data arrived).
+    pub fn updated_at(&self) -> Option<i64> {
+        match self {
+            CacheState::Fresh => None,
+            CacheState::Cached { updated_at, .. } | CacheState::Offline { updated_at, .. } => Some(*updated_at),
+        }
+    }
+
+    pub fn is_offline(&self) -> bool {
+        matches!(self, CacheState::Offline { .. })
+    }
+
+    pub fn is_refreshing(&self) -> bool {
+        matches!(self, CacheState::Cached { refreshing: true, .. })
+    }
+}
+
+/// Shown where a view has nothing cached while MyCamu is unreachable.
+pub const OFFLINE_NOT_CACHED: &str = "Offline — this isn't in the local cache yet. Press r to retry.";
+
+/// A saved session plus the matching `cache.json` snapshot: enough to open straight on Main.
+#[derive(Debug, Clone)]
+pub struct CachedStart {
+    pub ctx: SessionContext,
+    pub email: String,
+    pub snapshot: Snapshot,
+}
+
 /// Everything `App` needs from the outside world; lets tests build an offline app.
 pub struct AppInit {
     pub config: Config,
@@ -686,6 +739,8 @@ pub struct AppInit {
     pub force_login: bool,
     pub has_cached_session: bool,
     pub today: NaiveDate,
+    /// Saved session + matching snapshot for an instant, offline-capable start.
+    pub cached: Option<CachedStart>,
 }
 
 pub struct App {
@@ -806,6 +861,25 @@ pub struct App {
     /// Recent rows that fit on screen (written by the renderer).
     pub lv_recent_capacity: Cell<usize>,
 
+    // Offline-first cache
+    pub cache_state: CacheState,
+    /// Live data arrived since the last `cache.json` write (flushed on the next tick).
+    pub cache_dirty: bool,
+    /// Days / weeks / attendance logs shown from the cache that haven't been refetched yet.
+    pub tt_stale: HashSet<NaiveDate>,
+    pub wk_stale: HashSet<NaiveDate>,
+    pub att_log_stale: HashSet<String>,
+    /// Fixed Unix time for tests; `None` uses the clock.
+    pub epoch_override: Option<i64>,
+
+    // Updates
+    /// A newer camu-tui on crates.io (from the background check).
+    pub update_available: Option<String>,
+    /// Set by the palette's "Update camu-tui": `main` upgrades after restoring the terminal.
+    pub update_on_exit: Option<String>,
+
+    /// Background work (sign-in, refresh) may start; off in unit tests.
+    connect: bool,
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
 }
@@ -824,18 +898,37 @@ impl App {
             .map(config::load_and_migrate)
             .unwrap_or_default();
         let base_url = env_any(&["CAMU_BASE_URL"]).unwrap_or_else(|| config.base_url.clone());
+        let email = env_any(&["CAMU_EMAIL", "CAMU_PARENT_EMAIL"]).unwrap_or_default();
+        let saved = api::load_saved_session();
+        let has_cached_session = saved.is_some();
+        // Open instantly on the last data seen, when it belongs to this portal and account.
+        let cached = saved
+            .filter(|_| !force_login)
+            .filter(|s| cache::normalize_url(&s.base_url) == cache::normalize_url(&base_url))
+            .filter(|s| email.trim().is_empty() || s.email.trim().eq_ignore_ascii_case(email.trim()))
+            .and_then(|s| {
+                let snapshot = cache::load_from(config_dir.as_deref()?, &s.base_url, &s.ctx.stu_id)?;
+                Some(CachedStart { ctx: s.ctx, email: s.email, snapshot })
+            });
         let init = AppInit {
             base_url,
-            email: env_any(&["CAMU_EMAIL", "CAMU_PARENT_EMAIL"]).unwrap_or_default(),
+            email,
             password: env_any(&["CAMU_PASSWORD", "CAMU_PARENT_PASSWORD"]).unwrap_or_default(),
             cron_status: cron::get_status(),
             config,
             config_dir,
             force_login,
-            has_cached_session: api::load_saved_session().is_some(),
+            has_cached_session,
             today: Local::now().date_naive(),
+            cached,
         };
-        Self::from_init(init, true)
+        let app = Self::from_init(init, true);
+        // Daily crates.io check: never blocks, silent when offline.
+        let (tx, dir) = (app.tx.clone(), app.config_dir.clone());
+        thread::spawn(move || {
+            let _ = tx.send(WorkerEvent::UpdateChecked(crate::update::available_update(dir.as_deref())));
+        });
+        app
     }
 
     pub fn from_init(init: AppInit, connect: bool) -> Self {
@@ -933,18 +1026,179 @@ impl App {
             lv_periods_errors: HashMap::new(),
             confirm_leave_cancel: None,
             lv_recent_capacity: Cell::new(usize::MAX),
+            cache_state: CacheState::Fresh,
+            cache_dirty: false,
+            tt_stale: HashSet::new(),
+            wk_stale: HashSet::new(),
+            att_log_stale: HashSet::new(),
+            epoch_override: None,
+            update_available: None,
+            update_on_exit: None,
+            connect,
             tx,
             rx,
         };
 
+        if !init.force_login
+            && let Some(start) = init.cached
+        {
+            app.hydrate(start);
+        }
         if connect && !init.force_login {
-            if app.has_password_creds() {
+            if app.cache_state != CacheState::Fresh {
+                app.start_background_refresh();
+            } else if app.has_password_creds() {
                 app.start_login();
             } else if init.has_cached_session {
                 app.start_session_restore();
             }
         }
         app
+    }
+
+    // ───────────────────────────── offline-first cache ─────────────────────────────
+
+    /// Current Unix time (or the test override).
+    pub fn epoch_now(&self) -> i64 {
+        self.epoch_override.unwrap_or_else(cache::now_epoch)
+    }
+
+    /// `8m ago` for the cached data on screen (`None` once live data arrived).
+    pub fn cache_age(&self) -> Option<String> {
+        self.cache_state.updated_at().map(|t| cache::age_label(t, self.epoch_now()))
+    }
+
+    /// Opens straight on Main with the cached snapshot; the background refresh replaces it.
+    pub fn hydrate(&mut self, start: CachedStart) {
+        let snap = start.snapshot;
+        if self.email.value().trim().is_empty() && !start.email.trim().is_empty() {
+            self.email = Input::new(start.email);
+        }
+        self.ctx = Some(start.ctx);
+        self.pass_types = snap.pass_types;
+        self.set_passes(snap.passes);
+        self.set_leaves(snap.leaves);
+        if !snap.leave_types.is_empty() {
+            self.leave_types = Some(snap.leave_types);
+        }
+        self.att = snap.attendance;
+        self.att_log_stale = snap.attendance_logs.keys().cloned().collect();
+        self.att_log_cache = snap.attendance_logs.into_iter().collect();
+        let parse = |k: &str| NaiveDate::parse_from_str(k, DATE_FMT).ok();
+        self.tt_cache = snap.day_timetables.into_iter().filter_map(|(k, v)| Some((parse(&k)?, v))).collect();
+        self.wk_cache = snap.week_timetables.into_iter().filter_map(|(k, v)| Some((parse(&k)?, v))).collect();
+        self.tt_stale = self.tt_cache.keys().copied().collect();
+        self.wk_stale = self.wk_cache.keys().copied().collect();
+        self.screen = Screen::Main;
+        self.cache_state = CacheState::Cached { updated_at: snap.updated_at, refreshing: true };
+        // The top bar's tag carries the (ticking) age; the status just says what's going on.
+        self.set_status(Tone::Info, "Showing cached data · refreshing in the background…");
+    }
+
+    /// The data on screen as a `cache.json` snapshot (`None` before anyone is signed in).
+    pub fn snapshot(&self) -> Option<Snapshot> {
+        let ctx = self.ctx.as_ref().filter(|c| !c.stu_id.trim().is_empty())?;
+        let mut snap = Snapshot::new(self.base_url.value(), &ctx.stu_id, self.epoch_now());
+        snap.pass_types = self.pass_types.clone();
+        snap.leave_types = self.leave_types.clone().unwrap_or_default();
+        snap.passes = self.passes.clone();
+        snap.leaves = self.leaves.clone();
+        snap.attendance = self.att.clone();
+        snap.attendance_logs = self.att_log_cache.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let key = |d: &NaiveDate| d.format(DATE_FMT).to_string();
+        snap.day_timetables = self.tt_cache.iter().map(|(d, v)| (key(d), v.clone())).collect::<BTreeMap<_, _>>();
+        snap.week_timetables = self.wk_cache.iter().map(|(d, v)| (key(d), v.clone())).collect::<BTreeMap<_, _>>();
+        snap.prune();
+        Some(snap)
+    }
+
+    /// Writes the current data to `cache.json` (atomic, `0600`); failures only cost the cache.
+    pub fn persist_cache(&mut self) {
+        self.cache_dirty = false;
+        let (Some(dir), Some(snap)) = (self.config_dir.clone(), self.snapshot()) else {
+            return;
+        };
+        let _ = cache::save_to(&dir, &snap);
+    }
+
+    /// Re-runs the silent refresh after it failed (`r` / `ctrl+r` while offline).
+    pub fn retry_refresh(&mut self) {
+        let updated_at = self.cache_state.updated_at().unwrap_or_else(|| self.epoch_now());
+        self.cache_state = CacheState::Cached { updated_at, refreshing: true };
+        self.set_status(Tone::Info, "Reconnecting to MyCamu…");
+        self.start_background_refresh();
+    }
+
+    /// Reconnects behind the cached data without blocking the UI: email + password when known,
+    /// else the saved session cookie. Ends in `Reconnected` or `ReconnectFailed`.
+    fn start_background_refresh(&mut self) {
+        if !self.connect {
+            return;
+        }
+        let base_url = self.base_url.value().trim().to_string();
+        let email = self.email.value().trim().to_string();
+        let password = self.password.value().to_string();
+        let use_password = self.has_password_creds();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = if use_password {
+                login_or_restore(&base_url, &email, &password).map(|(c, ctx, t, b, _)| (c, ctx, t, b, None))
+            } else {
+                api::restore_saved_session(Some(&base_url)).map(|(c, ctx, t, b, e)| (c, ctx, t, b, Some(e)))
+            };
+            let ev = match res {
+                Ok((client, ctx, types, book, email)) => WorkerEvent::Reconnected { client, ctx, types, book, email },
+                Err(e) => WorkerEvent::ReconnectFailed(e),
+            };
+            let _ = tx.send(ev);
+        });
+    }
+
+    /// Deletes `cache.json` (the data on screen stays until the app closes).
+    pub fn clear_local_cache(&mut self) {
+        let Some(dir) = self.config_dir.clone() else {
+            self.toast(Tone::Warn, "No config directory — nothing cached.");
+            return;
+        };
+        match cache::clear(&dir) {
+            Ok(()) => {
+                self.cache_dirty = false;
+                self.toast(Tone::Success, "Local cache cleared");
+                self.set_status(Tone::Success, "Local cache cleared · it refills as live data loads.");
+            }
+            Err(e) => self.set_status(Tone::Error, format!("Couldn't clear the cache: {e}")),
+        }
+    }
+
+    /// Everything on screen, refetched (`ctrl+r`'s bigger sibling in the palette).
+    fn refresh_all(&mut self) {
+        if self.client.is_none() {
+            if self.cache_state != CacheState::Fresh {
+                self.retry_refresh();
+            } else {
+                self.toast(Tone::Warn, "Not signed in — press ctrl+l.");
+            }
+            return;
+        }
+        if !self.busy {
+            self.start_refresh();
+        }
+        self.att_log_cache.clear();
+        self.att_log_stale.clear();
+        if self.att.is_some() || self.view == View::Attendance {
+            self.request_attendance();
+        }
+        if self.att_log.is_some() {
+            self.request_attendance_log(true);
+        }
+        self.request_leave_types(true);
+        if self.view == View::Timetable {
+            self.request_timetable(true);
+        }
+        if self.view == View::Leave {
+            self.lv_refresh();
+        }
+        self.set_status(Tone::Info, "Refreshing all data…");
     }
 
     // ───────────────────────────── helpers ─────────────────────────────
@@ -1057,9 +1311,11 @@ impl App {
         }
     }
 
+    /// Live `getAllleave/` data (also queued for `cache.json`).
     fn set_book(&mut self, book: LeaveBook) {
         self.set_passes(book.passes);
         self.set_leaves(book.leaves);
+        self.cache_dirty = true;
     }
 
     fn switch_view(&mut self, view: View) {
@@ -1095,6 +1351,9 @@ impl App {
     }
 
     fn clear_academics(&mut self) {
+        self.tt_stale.clear();
+        self.wk_stale.clear();
+        self.att_log_stale.clear();
         self.tt_cache.clear();
         self.tt_errors.clear();
         self.tt_inflight.clear();
@@ -1132,6 +1391,9 @@ impl App {
         while let Ok(ev) = self.rx.try_recv() {
             self.handle_worker_event(ev);
         }
+        if self.cache_dirty {
+            self.persist_cache();
+        }
         if self.view == View::Timetable
             && self.screen == Screen::Main
             && self.tt_nav_at.is_none_or(|t| t.elapsed().as_millis() >= TIMETABLE_DEBOUNCE_MS)
@@ -1147,7 +1409,7 @@ impl App {
         }
     }
 
-    fn handle_worker_event(&mut self, ev: WorkerEvent) {
+    pub(crate) fn handle_worker_event(&mut self, ev: WorkerEvent) {
         match ev {
             WorkerEvent::LoginOk {
                 client,
@@ -1177,6 +1439,7 @@ impl App {
                 self.clear_academics();
                 self.pass_types = types;
                 self.set_book(book);
+                self.cache_state = CacheState::Fresh;
                 self.screen = Screen::Main;
                 self.cookie.reset();
                 let base = self.base_url.value().trim().trim_end_matches('/').to_string();
@@ -1189,6 +1452,65 @@ impl App {
                     self.switch_view(self.view);
                 }
             }
+            // An explicit sign-in since (ctrl+l) supersedes a silent refresh still in flight.
+            WorkerEvent::Reconnected { .. } | WorkerEvent::ReconnectFailed(_) if !self.cache_state.is_refreshing() => {}
+            WorkerEvent::Reconnected { client, ctx, types, book, email } => {
+                let same_account = self.ctx.as_ref().is_some_and(|c| c.stu_id == ctx.stu_id);
+                if !same_account {
+                    // A different student than the cache showed: start clean, like a sign-in.
+                    return self.handle_worker_event(WorkerEvent::LoginOk { client, ctx, types, book, email });
+                }
+                if let Some(e) = email
+                    && self.email.value().trim().is_empty()
+                {
+                    self.email = Input::new(e);
+                }
+                if self.remember_creds && self.has_password_creds() {
+                    let _ = cron::save_credentials(self.base_url.value(), self.email.value(), self.password.value());
+                    self.cron_status.has_saved_creds = true;
+                }
+                self.client = Some(client);
+                self.ctx = Some(ctx);
+                self.pass_types = types;
+                self.set_book(book);
+                self.cache_state = CacheState::Fresh;
+                // Cached data stays on screen while its live copy loads.
+                if self.att.is_some() || self.view == View::Attendance {
+                    self.request_attendance();
+                }
+                if self.leave_types.is_some() || self.view == View::Leave {
+                    self.request_leave_types(true);
+                }
+                if self.att_log.is_some() {
+                    self.request_attendance_log(false);
+                }
+                if self.view == View::Timetable {
+                    self.request_timetable(false);
+                }
+                let pending = self.pending_count();
+                let msg = if pending > 0 {
+                    format!("Up to date · {pending} pending approval.")
+                } else {
+                    format!("Up to date · {} passes · {} leaves.", self.passes.len(), self.leaves.len())
+                };
+                self.set_status(Tone::Success, msg);
+            }
+            WorkerEvent::ReconnectFailed(err) => {
+                let updated_at = self.cache_state.updated_at().unwrap_or_else(|| self.epoch_now());
+                if api::is_transient_error(&err) {
+                    // Offline / rate-limited / server trouble: keep the cached data up.
+                    self.set_status(Tone::Warn, format!("Offline — showing cached data · r retries ({err})"));
+                    self.cache_state = CacheState::Offline { updated_at, reason: err };
+                } else {
+                    // The session or the credentials are genuinely no good: sign in again.
+                    self.cache_state = CacheState::Fresh;
+                    self.screen = Screen::Login;
+                    self.login_field = if self.cookie_mode { LoginField::Cookie } else { LoginField::Password };
+                    self.login_error = Some(format!("{err} Please sign in again."));
+                    self.set_status(Tone::Error, "Session expired — please sign in again.");
+                }
+            }
+            WorkerEvent::UpdateChecked(latest) => self.update_available = latest,
             WorkerEvent::LoginErr(err) => {
                 self.busy = false;
                 self.screen = Screen::Login;
@@ -1271,7 +1593,9 @@ impl App {
                 match result {
                     Ok(day) => {
                         self.tt_errors.remove(&date);
+                        self.tt_stale.remove(&date);
                         self.tt_cache.insert(date, day);
+                        self.cache_dirty = true;
                         if date == self.tt_date {
                             self.tt_autoscroll();
                         }
@@ -1289,7 +1613,9 @@ impl App {
                 match result {
                     Ok(week) => {
                         self.wk_errors.remove(&monday);
+                        self.wk_stale.remove(&monday);
                         self.wk_cache.insert(monday, week);
+                        self.cache_dirty = true;
                         if monday == week_monday(self.tt_date) {
                             self.wk_autoscroll();
                         }
@@ -1312,6 +1638,7 @@ impl App {
                         self.att_error = None;
                         self.att_idx = self.att_idx.min(summary.subjects.len().saturating_sub(1));
                         self.att = Some(summary);
+                        self.cache_dirty = true;
                     }
                     Err(e) => {
                         self.att_error = Some(e);
@@ -1323,7 +1650,9 @@ impl App {
                 let open = self.att_log.as_mut().filter(|l| l.subject.id == subj_id);
                 match result {
                     Ok(list) => {
+                        self.att_log_stale.remove(&subj_id);
                         self.att_log_cache.insert(subj_id, list);
+                        self.cache_dirty = true;
                         if let Some(log) = open {
                             log.loading = false;
                             log.error = None;
@@ -1343,6 +1672,7 @@ impl App {
                 match res {
                     Ok(types) => {
                         self.leave_types_error = None;
+                        self.cache_dirty = true;
                         // Keep the Leave form's pick if the new list has the same type.
                         let picked = self.lv.type_idx.map(|_| self.lv_leave());
                         self.leave_types = Some(types);
@@ -1693,6 +2023,7 @@ impl App {
                     self.login_error = None;
                     self.login_field = if self.cookie_mode { LoginField::Cookie } else { LoginField::Email };
                 }
+                KeyCode::Char('r') if self.client.is_none() && self.cache_state.is_offline() => self.retry_refresh(),
                 KeyCode::Char('r') if !self.busy => self.start_refresh(),
                 KeyCode::Char('s') if self.view == View::Leave => self.submit_leave_form(),
                 KeyCode::Char('v') if self.view == View::Leave => self.paste_from_clipboard(),
@@ -1729,6 +2060,12 @@ impl App {
             && matches!(key.code, KeyCode::Esc | KeyCode::Backspace)
         {
             self.att_log = None;
+            return;
+        }
+
+        // Offline with cached data: `r` reconnects, whichever view is open.
+        if key.code == KeyCode::Char('r') && self.client.is_none() && self.cache_state.is_offline() {
+            self.retry_refresh();
             return;
         }
 
@@ -1926,6 +2263,9 @@ impl App {
         if !self.has_program_meta() {
             return Fetch::NeedsResignIn;
         }
+        if self.client.is_none() && self.cache_state.is_offline() {
+            return Fetch::Failed(OFFLINE_NOT_CACHED);
+        }
         match self.tt_errors.get(&self.tt_date) {
             Some(e) => Fetch::Failed(e),
             None => Fetch::Loading,
@@ -1946,7 +2286,8 @@ impl App {
         if self.tt_inflight.contains(&date) {
             return;
         }
-        if !force && (self.tt_cache.contains_key(&date) || self.tt_errors.contains_key(&date)) {
+        let fresh = self.tt_cache.contains_key(&date) && !self.tt_stale.contains(&date);
+        if !force && (fresh || self.tt_errors.contains_key(&date)) {
             return;
         }
         let (Some(client), Some(ctx)) = (self.client.clone(), self.ctx.clone()) else {
@@ -1981,6 +2322,9 @@ impl App {
         if !self.has_program_meta() {
             return Fetch::NeedsResignIn;
         }
+        if self.client.is_none() && self.cache_state.is_offline() {
+            return Fetch::Failed(OFFLINE_NOT_CACHED);
+        }
         match self.wk_errors.get(&monday) {
             Some(e) => Fetch::Failed(e),
             None => Fetch::Loading,
@@ -1993,7 +2337,8 @@ impl App {
         if self.wk_inflight.contains(&monday) {
             return;
         }
-        if !force && (self.wk_cache.contains_key(&monday) || self.wk_errors.contains_key(&monday)) {
+        let fresh = self.wk_cache.contains_key(&monday) && !self.wk_stale.contains(&monday);
+        if !force && (fresh || self.wk_errors.contains_key(&monday)) {
             return;
         }
         let (Some(client), Some(ctx)) = (self.client.clone(), self.ctx.clone()) else {
@@ -2100,6 +2445,9 @@ impl App {
         if !self.has_program_meta() {
             return Fetch::NeedsResignIn;
         }
+        if self.client.is_none() && self.cache_state.is_offline() {
+            return Fetch::Failed(OFFLINE_NOT_CACHED);
+        }
         match (&self.att_error, self.att_loading) {
             (Some(e), false) => Fetch::Failed(e),
             _ => Fetch::Loading,
@@ -2142,7 +2490,8 @@ impl App {
             return;
         };
         let id = log.subject.id.clone();
-        if log.loading || (!force && self.att_log_cache.contains_key(&id)) {
+        let fresh = self.att_log_cache.contains_key(&id) && !self.att_log_stale.contains(&id);
+        if log.loading || (!force && fresh) {
             return;
         }
         let (Some(client), Some(ctx)) = (self.client.clone(), self.ctx.clone()) else {
@@ -3617,23 +3966,12 @@ impl App {
                     self.open_attendance_log();
                 }
             }
-            CommandId::Refresh => {
-                if self.client.is_none() {
-                    self.toast(Tone::Warn, "Not signed in — press ctrl+l.");
-                    return;
-                }
-                if !self.busy {
-                    self.start_refresh();
-                }
-                match self.view {
-                    View::Timetable => self.request_timetable(true),
-                    View::Attendance if self.att_log.is_some() => self.request_attendance_log(true),
-                    View::Attendance => {
-                        self.att_log_cache.clear();
-                        self.request_attendance();
-                    }
-                    View::Leave => self.lv_refresh(),
-                    _ => {}
+            CommandId::Refresh => self.refresh_all(),
+            CommandId::ClearCache => self.clear_local_cache(),
+            CommandId::Update => {
+                if let Some(v) = self.update_available.clone() {
+                    self.update_on_exit = Some(v);
+                    self.should_quit = true;
                 }
             }
             CommandId::SignIn => {
@@ -3803,6 +4141,13 @@ impl App {
             Target::CronPill => {
                 self.switch_view(View::Defaults);
                 self.defaults_field = DefaultsField::Cron;
+            }
+            Target::CachePill if self.client.is_none() && self.cache_state.is_offline() => self.retry_refresh(),
+            Target::UpdatePill => {
+                self.toggle_palette();
+                if let Some(p) = self.palette.as_mut() {
+                    p.input = Input::new("update camu".to_string());
+                }
             }
             // 1 Run
             Target::RunField(f) => self.run_field = f,
@@ -4138,6 +4483,7 @@ pub(crate) mod tests {
                 force_login: true,
                 has_cached_session: false,
                 today: thu(),
+                cached: None,
             },
             false,
         );
@@ -4165,7 +4511,13 @@ pub(crate) mod tests {
     }
 
     pub fn signed_in(app: &mut App) {
-        app.ctx = Some(SessionContext {
+        app.ctx = Some(student_ctx());
+        app.screen = Screen::Main;
+        app.now_override = thu().and_hms_opt(9, 20, 0);
+    }
+
+    pub fn student_ctx() -> SessionContext {
+        SessionContext {
             stu_id: "S1".into(),
             in_id: "I1".into(),
             user_id: "P1".into(),
@@ -4181,9 +4533,279 @@ pub(crate) mod tests {
             sec_id: "SECA".into(),
             cm_prog_id: "CMP1".into(),
             ..SessionContext::default()
-        });
-        app.screen = Screen::Main;
+        }
+    }
+
+    /// When `cache::tests::sample_snapshot` was saved.
+    pub const CACHED_AT: i64 = 1_766_000_000;
+
+    /// An app opened from a saved session + `cache.json`, 8 minutes after the snapshot.
+    pub fn cached_app() -> (App, PathBuf) {
+        let dir = crate::config::tests::temp_dir("cached-app");
+        let config = Config::default();
+        let mut app = App::from_init(
+            AppInit {
+                cron_status: offline_status(),
+                base_url: config.base_url.clone(),
+                config,
+                config_dir: Some(dir.clone()),
+                email: String::new(),
+                password: String::new(),
+                force_login: false,
+                has_cached_session: true,
+                today: thu(),
+                cached: Some(CachedStart {
+                    ctx: student_ctx(),
+                    email: "parent@example.com".into(),
+                    snapshot: crate::cache::tests::sample_snapshot(),
+                }),
+            },
+            false,
+        );
+        app.epoch_override = Some(CACHED_AT + 8 * 60);
         app.now_override = thu().and_hms_opt(9, 20, 0);
+        (app, dir)
+    }
+
+    fn live_book(n: usize) -> LeaveBook {
+        LeaveBook {
+            passes: (0..n).map(|i| record(&format!("live{i}"), "2026-12-20T01:00:00Z", "APPRVD", "APPRVD")).collect(),
+            leaves: vec![leave_rec("L9", "2026-12-12", "Approved", false)],
+        }
+    }
+
+    fn local_client() -> CamuClient {
+        CamuClient::new("http://127.0.0.1:9").unwrap()
+    }
+
+    #[test]
+    fn instant_startup_from_cache_enters_main() {
+        let started = Instant::now();
+        let (app, _) = cached_app();
+        assert!(started.elapsed().as_millis() < 50, "cached start took {:?}", started.elapsed());
+        assert_eq!(app.screen, Screen::Main, "no sign-in screen, no waiting");
+        assert!(app.client.is_none(), "nothing live yet");
+        assert_eq!(app.ctx.as_ref().unwrap().student_name, "Jane Doe");
+        assert_eq!(app.email.value(), "parent@example.com");
+        assert_eq!(app.cache_state, CacheState::Cached { updated_at: CACHED_AT, refreshing: true });
+        assert_eq!(app.cache_age().as_deref(), Some("8m ago"));
+        assert_eq!((app.passes.len(), app.pending_count(), app.leaves.len()), (1, 1, 1));
+        assert_eq!(app.pass_types.len(), 1);
+        assert_eq!(app.leave_types.as_ref().unwrap()[0].code, "OD");
+        assert_eq!(app.att.as_ref().unwrap().subjects[0].label(), "Operating Systems");
+        assert_eq!(app.att_log_cache["SUB1"].len(), 1);
+        assert!(matches!(app.timetable_state(), Fetch::Ready(day) if day.periods.len() == 1));
+        assert!(app.wk_cache.contains_key(&d(14)));
+        assert_eq!(app.status.text, "Showing cached data · refreshing in the background…");
+        // Everything shown from the cache is refetched once live.
+        assert!(app.tt_stale.contains(&thu()) && app.wk_stale.contains(&d(14)) && app.att_log_stale.contains("SUB1"));
+
+        // A day the cache doesn't have is "loading" while the refresh runs.
+        let mut app = app;
+        press(&mut app, KeyCode::Char('4'));
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.timetable_state(), Fetch::Loading);
+
+        // --login skips the cache entirely.
+        let dir = crate::config::tests::temp_dir("cached-forced");
+        let forced = App::from_init(
+            AppInit {
+                cron_status: offline_status(),
+                base_url: Config::default().base_url,
+                config: Config::default(),
+                config_dir: Some(dir),
+                email: String::new(),
+                password: String::new(),
+                force_login: true,
+                has_cached_session: true,
+                today: thu(),
+                cached: Some(CachedStart {
+                    ctx: student_ctx(),
+                    email: "parent@example.com".into(),
+                    snapshot: crate::cache::tests::sample_snapshot(),
+                }),
+            },
+            false,
+        );
+        assert_eq!((forced.screen, forced.cache_state.clone()), (Screen::Login, CacheState::Fresh));
+        assert!(forced.passes.is_empty());
+    }
+
+    #[test]
+    fn silent_refresh_updates_data_and_clears_the_cached_tag() {
+        let (mut app, dir) = cached_app();
+        app.handle_worker_event(WorkerEvent::Reconnected {
+            client: local_client(),
+            ctx: student_ctx(),
+            types: Vec::new(),
+            book: live_book(2),
+            email: Some("parent@example.com".into()),
+        });
+        assert_eq!(app.screen, Screen::Main);
+        assert_eq!(app.cache_state, CacheState::Fresh);
+        assert_eq!(app.cache_age(), None, "the tag disappears");
+        assert!(app.client.is_some());
+        assert_eq!(app.passes.len(), 2);
+        assert_eq!(app.leaves[0].id, "L9");
+        assert!(app.status.text.starts_with("Up to date"), "{}", app.status.text);
+        // Cached academics stay on screen while their live copies load (no flash of "Loading…").
+        assert!(app.tt_cache.contains_key(&thu()) && app.att.is_some() && app.leave_types.is_some());
+        assert!(app.att_loading && app.leave_types_loading, "attendance & leave types refetch in the background");
+        // …and the fresh passes are written back to cache.json on the next tick.
+        assert!(app.cache_dirty);
+        app.persist_cache();
+        let snap = crate::cache::load_from(&dir, "https://student.camu.in", "S1").unwrap();
+        assert_eq!(snap.passes.len(), 2);
+        assert_eq!(snap.updated_at, CACHED_AT + 8 * 60);
+        assert!(snap.day_timetables.contains_key("2026-12-17"), "cached days survive the rewrite");
+
+        // A different student behind the saved session starts clean, like a fresh sign-in.
+        let (mut app, _) = cached_app();
+        app.handle_worker_event(WorkerEvent::Reconnected {
+            client: local_client(),
+            ctx: SessionContext { stu_id: "S2".into(), student_name: "Sam Roe".into(), ..student_ctx() },
+            types: Vec::new(),
+            book: live_book(1),
+            email: None,
+        });
+        assert_eq!(app.cache_state, CacheState::Fresh);
+        assert!(app.tt_cache.is_empty() && app.att.is_none() && app.att_log_cache.is_empty(), "no data leaks across accounts");
+        assert_eq!(app.ctx.as_ref().unwrap().stu_id, "S2");
+
+        // A sign-in made meanwhile (ctrl+l) wins over a late silent-refresh result.
+        let (mut app, _) = cached_app();
+        app.handle_worker_event(WorkerEvent::LoginOk {
+            client: local_client(),
+            ctx: SessionContext { stu_id: "S3".into(), ..student_ctx() },
+            types: Vec::new(),
+            book: live_book(1),
+            email: None,
+        });
+        app.handle_worker_event(WorkerEvent::Reconnected {
+            client: local_client(),
+            ctx: student_ctx(),
+            types: Vec::new(),
+            book: live_book(4),
+            email: None,
+        });
+        app.handle_worker_event(WorkerEvent::ReconnectFailed("Invalid email or password.".into()));
+        assert_eq!((app.ctx.as_ref().unwrap().stu_id.as_str(), app.passes.len()), ("S3", 1));
+        assert_eq!((app.screen, app.cache_state.clone()), (Screen::Main, CacheState::Fresh));
+    }
+
+    #[test]
+    fn failed_refresh_keeps_cached_data_offline_instead_of_kicking_to_login() {
+        let (mut app, _) = cached_app();
+        app.handle_worker_event(WorkerEvent::ReconnectFailed(
+            "Rate limited (HTTP 429 on /api/Leave/getAllleave/): Too many requests.".into(),
+        ));
+        assert_eq!(app.screen, Screen::Main);
+        assert!(matches!(&app.cache_state, CacheState::Offline { updated_at: CACHED_AT, reason } if reason.contains("429")));
+        assert_eq!(app.passes.len(), 1, "cached data stays visible");
+        assert_eq!(app.status.tone, Tone::Warn);
+        assert!(app.status.text.starts_with("Offline — showing cached data"), "{}", app.status.text);
+        // Something never cached says so instead of spinning forever.
+        press(&mut app, KeyCode::Char('4'));
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.timetable_state(), Fetch::Failed(OFFLINE_NOT_CACHED));
+        // `r` retries from any view…
+        press(&mut app, KeyCode::Char('r'));
+        assert_eq!(app.cache_state, CacheState::Cached { updated_at: CACHED_AT, refreshing: true });
+        assert_eq!(app.status.text, "Reconnecting to MyCamu…");
+        // …and so does ctrl+r.
+        app.handle_worker_event(WorkerEvent::ReconnectFailed(
+            "POST /api/gatepass/fetch-gatepasses-types failed: error sending request for url (https://x)".into(),
+        ));
+        assert!(app.cache_state.is_offline());
+        press_mod(&mut app, KeyCode::Char('r'), KeyModifiers::CONTROL);
+        assert!(app.cache_state.is_refreshing());
+        // A genuinely rejected session does go back to sign-in.
+        app.handle_worker_event(WorkerEvent::ReconnectFailed(
+            "Session cookie was rejected: HTTP 401 on POST /api/x: Unauthorized".into(),
+        ));
+        assert_eq!(app.screen, Screen::Login);
+        assert_eq!(app.cache_state, CacheState::Fresh);
+        assert!(app.login_error.as_deref().unwrap().contains("HTTP 401"));
+    }
+
+    #[test]
+    fn live_data_updates_persist_to_the_cache() {
+        use crate::academics::tests::{sample_attendance_output, sample_timetable_output};
+        let (mut app, dir) = test_app();
+        // Nothing to scope a snapshot to before sign-in.
+        app.cache_dirty = true;
+        app.on_tick();
+        assert!(!crate::cache::cache_path(&dir).exists());
+
+        signed_in(&mut app);
+        let day = DayTimetable::from_output(&sample_timetable_output()).unwrap();
+        app.handle_worker_event(WorkerEvent::TimetableLoaded { date: thu(), result: Ok(day.clone()) });
+        app.handle_worker_event(WorkerEvent::WeekLoaded { monday: d(14), result: Ok(sample_week()) });
+        let att = AttendanceSummary::from_output(&sample_attendance_output()).unwrap();
+        app.handle_worker_event(WorkerEvent::AttendanceLoaded(Ok(att.clone())));
+        app.handle_worker_event(WorkerEvent::AttendanceLogLoaded {
+            subj_id: "SUB1".into(),
+            result: Ok(vec![AttendanceLogEntry { for_date: "2026-12-15".into(), ..AttendanceLogEntry::default() }]),
+        });
+        app.handle_worker_event(WorkerEvent::LeaveTypesLoaded(Ok(leave_types())));
+        app.handle_worker_event(WorkerEvent::RecordsLoaded(Ok(live_book(3))));
+        assert!(app.cache_dirty);
+        app.on_tick();
+        assert!(!app.cache_dirty, "flushed once per tick");
+
+        let snap = crate::cache::load_from(&dir, "https://student.camu.in", "S1").expect("written on tick");
+        assert_eq!(snap.day_timetables["2026-12-17"], day);
+        assert_eq!(snap.week_timetables["2026-12-14"], sample_week());
+        assert_eq!(snap.attendance, Some(att));
+        assert_eq!(snap.attendance_logs["SUB1"].len(), 1);
+        assert_eq!(snap.leave_types, leave_types());
+        assert_eq!((snap.passes.len(), snap.leaves.len()), (3, 1));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(crate::cache::cache_path(&dir)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(crate::cache::load_from(&dir, "https://student.camu.in", "S2").is_none());
+
+        // Palette: Clear local cache removes the file but keeps what's on screen.
+        app.run_command(CommandId::ClearCache);
+        assert!(!crate::cache::cache_path(&dir).exists());
+        assert_eq!(app.passes.len(), 3);
+        assert_eq!(app.toast.as_ref().unwrap().text, "Local cache cleared");
+    }
+
+    #[test]
+    fn update_check_feeds_the_palette() {
+        let (mut app, _) = test_app();
+        signed_in(&mut app);
+        let titles = |app: &App| app.palette_catalog().into_iter().map(|c| c.title).collect::<Vec<_>>();
+        assert!(titles(&app).iter().any(|t| t == "Refresh all data"));
+        assert!(titles(&app).iter().any(|t| t == "Clear local cache"));
+        assert!(!titles(&app).iter().any(|t| t.starts_with("Update camu-tui")), "nothing to update to");
+        app.handle_worker_event(WorkerEvent::UpdateChecked(None));
+        assert_eq!(app.update_available, None);
+        app.handle_worker_event(WorkerEvent::UpdateChecked(Some("0.6.0".into())));
+        assert!(titles(&app).iter().any(|t| t == "Update camu-tui (v0.6.0 available)"));
+        ctrl_p(&mut app);
+        for c in "update camu".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.update_on_exit.as_deref(), Some("0.6.0"));
+        assert!(app.should_quit, "quits so main can upgrade with the terminal restored");
+    }
+
+    #[test]
+    fn refresh_all_reconnects_when_only_cached_data_is_shown() {
+        let (mut app, _) = cached_app();
+        app.handle_worker_event(WorkerEvent::ReconnectFailed("GET /x failed: timed out".into()));
+        app.run_command(CommandId::Refresh);
+        assert!(app.cache_state.is_refreshing(), "palette refresh retries the reconnect");
+        let (mut app, _) = test_app();
+        app.screen = Screen::Main;
+        app.run_command(CommandId::Refresh);
+        assert_eq!(app.toast.as_ref().unwrap().text, "Not signed in — press ctrl+l.");
     }
 
     pub fn press(app: &mut App, code: KeyCode) {

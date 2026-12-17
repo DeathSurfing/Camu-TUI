@@ -207,7 +207,12 @@ pub enum CommandId {
     SetTheme(Theme),
     /// Index into the attendance summary's subjects.
     OpenSubject(usize),
+    /// Refetch everything (or reconnect when showing cached / offline data).
     Refresh,
+    /// Delete `cache.json`.
+    ClearCache,
+    /// Quit and upgrade to the newer release the background check found.
+    Update,
     SignIn,
     ToggleHelp,
     Quit,
@@ -285,7 +290,11 @@ pub fn catalog(app: &App) -> Vec<Command> {
         }
     }
 
-    out.push(Command::new(C::Refresh, a, "Refresh data", "ctrl+r"));
+    out.push(Command::new(C::Refresh, a, "Refresh all data", "ctrl+r"));
+    out.push(Command::new(C::ClearCache, a, "Clear local cache", ""));
+    if let Some(v) = &app.update_available {
+        out.push(Command::new(C::Update, a, format!("Update camu-tui (v{v} available)"), ""));
+    }
     out.push(Command::new(C::SignIn, a, "Sign in / Switch account", "ctrl+l"));
     out.push(Command::new(C::ToggleHelp, a, "Toggle Help (?)", "?"));
     out.push(Command::new(C::Quit, a, "Quit", "q"));

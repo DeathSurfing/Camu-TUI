@@ -187,7 +187,7 @@ pub fn clear_saved_session() {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GatepassType {
     #[serde(rename = "passCd", default)]
     pub pass_cd: String,
@@ -224,7 +224,7 @@ impl GatepassType {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GatepassRecord {
     #[serde(rename = "_id", default)]
     pub id: String,
@@ -804,8 +804,9 @@ pub fn login_or_restore(
                 return Ok((client, saved.ctx, types, passes, true));
             }
             (Err(e), _) | (_, Err(e)) => {
-                // If rate-limited on an API call, don't burn a /login/validate call too
-                if e.contains("HTTP 429") {
+                // Rate-limited, offline or a server hiccup: keep the cached session (and don't
+                // burn a /login/validate call) — only a real rejection falls through.
+                if is_transient_error(&e) {
                     return Err(e);
                 }
                 // Session expired (401/etc.) — clear cache and fall through to fresh login
@@ -820,6 +821,29 @@ pub fn login_or_restore(
     let types = client.get_gatepass_types()?;
     let passes = client.list_leave_book(&ctx.stu_id)?;
     Ok((client, ctx, types, passes, false))
+}
+
+/// Whether an API error is worth retrying later (offline, timeouts, HTTP 429 / 5xx) rather
+/// than a genuine auth failure (bad credentials, an expired or rejected session).
+pub fn is_transient_error(err: &str) -> bool {
+    if err.contains("HTTP 429") || err.contains("Rate limited") {
+        return true;
+    }
+    // `HTTP 502 on POST /api/...` — the server, not the credentials.
+    if let Some(rest) = err.split("HTTP ").nth(1)
+        && rest.starts_with('5')
+        && rest.get(..3).is_some_and(|c| c.chars().all(|ch| ch.is_ascii_digit()))
+    {
+        return true;
+    }
+    // reqwest send/read failures: `GET /path failed: error sending request …`, DNS, timeouts.
+    let lower = err.to_ascii_lowercase();
+    ((lower.starts_with("get ") || lower.starts_with("post ")) && lower.contains(" failed: "))
+        || lower.contains("failed reading response body")
+        || lower.contains("error sending request")
+        || lower.contains("timed out")
+        || lower.contains("connection refused")
+        || lower.contains("dns error")
 }
 
 /// Parses a user-supplied cookie. Accepts a bare `connect.sid` value, `name=value`,
@@ -900,12 +924,9 @@ pub fn restore_saved_session(base_url: Option<&str>) -> Result<RestoredSession, 
         return Err(format!("Cached session is for {}, not {}.", saved.base_url, url.trim()));
     }
     let client = CamuClient::from_saved_session(&saved)?;
-    let types = client
-        .get_gatepass_types()
-        .map_err(|e| format!("Session cookie was rejected: {e}"))?;
-    let passes = client
-        .list_leave_book(&saved.ctx.stu_id)
-        .map_err(|e| format!("Session cookie was rejected: {e}"))?;
+    let rejected = |e: String| if is_transient_error(&e) { e } else { format!("Session cookie was rejected: {e}") };
+    let types = client.get_gatepass_types().map_err(rejected)?;
+    let passes = client.list_leave_book(&saved.ctx.stu_id).map_err(rejected)?;
     let _ = write_saved_session(&client.export_session(&saved.email, &saved.ctx));
     Ok((client, saved.ctx, types, passes, saved.email))
 }
@@ -1064,6 +1085,29 @@ pub fn format_camu_iso(date: NaiveDate, time: NaiveTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_errors_are_told_apart_from_auth_failures() {
+        for e in [
+            "Rate limited (HTTP 429 on /login/validate): Too many requests.",
+            "HTTP 502 on POST /api/Leave/getAllleave/: Bad Gateway",
+            "HTTP 503 on GET /api/x: down",
+            "POST /api/gatepass/fetch-gatepasses-types failed: error sending request for url (https://x)",
+            "GET /api/x failed: operation timed out",
+            "Failed reading response body: connection reset",
+        ] {
+            assert!(is_transient_error(e), "{e}");
+        }
+        for e in [
+            "Invalid email or password.",
+            "Session cookie was rejected: HTTP 401 on POST /api/x: Unauthorized",
+            "HTTP 403 on GET /api/x: Forbidden",
+            "Account is temporarily locked. Try again later.",
+            "No cached session found.",
+        ] {
+            assert!(!is_transient_error(e), "{e}");
+        }
+    }
 
     fn program_ctx() -> SessionContext {
         let mut ctx = SessionContext {

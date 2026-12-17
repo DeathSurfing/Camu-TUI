@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 // ───────────────────────────── leave types ─────────────────────────────
 
 /// One `STUD_LEAVE_TYPE` code (`code` goes into `LvTy`, `text` is shown).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LeaveType {
     pub code: String,
     pub text: String,
@@ -509,7 +510,7 @@ pub fn parse_apply_response(output: &Value) -> Result<String, String> {
 // ───────────────────────────── records & cancel ─────────────────────────────
 
 /// A leave / OD from `getAllleave/` (the entries with `isGatepass: false`).
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct LeaveRecord {
     #[serde(rename = "_id", default, deserialize_with = "de_str")]
     pub id: String,

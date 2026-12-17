@@ -1,6 +1,6 @@
 [package]
 name = "camu-tui"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Minimal Rust TUI for MyCamu: gate pass date-range automation, OD/medical/leave applications, weekly cron, daily timetable, and attendance tracker"
 license = "MIT"
@@ -8,7 +8,7 @@ repository = "https://github.com/DeathSurfing/Camu-TUI"
 readme = "README.md"
 keywords = ["camu", "mycamu", "tui", "timetable", "attendance"]
 categories = ["command-line-utilities"]
-exclude = [".env*"]
+exclude = [".env*", ".github", "Formula"]
 
 [[bin]]
 name = "camu"
@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22"
-chrono = { version = "0.4", features = ["clock"] }
+chrono = { version = "0.4", features = ["clock", "serde"] }
 crossterm = "0.29"
 dotenvy = "0.15"
 ratatui = "0.30"

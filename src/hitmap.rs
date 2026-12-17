@@ -28,6 +28,10 @@ pub enum Target {
     // ── top bar ──
     Tab(View),
     CronPill,
+    /// The `offline · cached …` tag: a click retries the refresh.
+    CachePill,
+    /// The `v0.6.0 available` tag: a click opens the palette on the update command.
+    UpdatePill,
     /// An inline text editor (dates, reason, range): clicking it keeps the edit open.
     EditInput,
     // ── 1 Run ──

@@ -5,7 +5,7 @@
 
 use crate::api::parse_flexible_time;
 use chrono::{Datelike, NaiveDate, NaiveTime, Timelike};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 // ───────────────────────────── lenient serde helpers ─────────────────────────────
@@ -162,7 +162,7 @@ pub fn parse_day(s: &str) -> Option<NaiveDate> {
 
 // ───────────────────────────── timetable ─────────────────────────────
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Period {
     /// Period id (`_id`): what `/api/Leave/crtLv` expects in `periods`.
     #[serde(rename = "_id", default, deserialize_with = "de_str")]
@@ -279,7 +279,7 @@ pub fn hm(t: NaiveTime) -> (u32, u32) {
     (t.hour(), t.minute())
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Holiday {
     #[serde(default, deserialize_with = "de_str")]
     pub title: String,
@@ -289,7 +289,8 @@ pub struct Holiday {
     pub working_type: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DayTimetable {
     pub periods: Vec<Period>,
     pub holidays: Vec<Holiday>,
@@ -377,7 +378,7 @@ fn minute_of(t: NaiveTime) -> NaiveTime {
 }
 
 /// One scheduled class from the weekly (`showCurWeek`) timetable.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WeekClass {
     #[serde(rename = "_id", default, deserialize_with = "de_str")]
     pub id: String,
@@ -451,7 +452,8 @@ struct RawWeekHoliday {
 }
 
 /// One day of a holiday, already clamped to the week.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DayHoliday {
     pub date: NaiveDate,
     pub title: String,
@@ -464,7 +466,8 @@ pub struct WeekSlot {
     pub end: Option<NaiveTime>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WeekTimetable {
     pub monday: NaiveDate,
     /// Primary + secondary classes, sorted by day then start time.
@@ -605,7 +608,7 @@ impl WeekTimetable {
 #[cfg(test)]
 pub const DEFAULT_MIN_ATTENDANCE: f64 = 75.0;
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SubjectAttendance {
     #[serde(rename = "SubjCd", default, deserialize_with = "de_str")]
     pub code: String,
@@ -650,7 +653,7 @@ struct SubjectRef {
     id: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AttendanceSummary {
     #[serde(rename = "OvrAllPrcntg", default, deserialize_with = "de_f64")]
     pub overall_pct: f64,
@@ -781,7 +784,7 @@ pub fn attendance_margin(pnt: u32, all: u32, min_pct: f64) -> Margin {
     Margin::Attend(k.min(u32::MAX as f64) as u32)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AttendanceLogEntry {
     #[serde(rename = "ForDate", default, deserialize_with = "de_str")]
     pub for_date: String,

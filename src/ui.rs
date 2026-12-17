@@ -6,7 +6,7 @@ use crate::academics::{
 };
 use crate::api::parse_flexible_time;
 use crate::app::{
-    App, DefaultsField, EditTarget, Fetch, LeaveField, LogKind, LoginField, OdFocus, PlanAction, RunField, Screen,
+    App, CacheState, DefaultsField, EditTarget, Fetch, LeaveField, LogKind, LoginField, OdFocus, PlanAction, RunField, Screen,
     Tone, TtMode, View, count_plan, date_words, pass_date_label,
 };
 use crate::hitmap::{ScrollZone, Target};
@@ -360,10 +360,69 @@ fn draw_main(frame: &mut Frame, app: &App, area: Rect) {
 
 // ───────────────────────────── chrome ─────────────────────────────
 
+/// The subtle tags on the top bar's rule: data freshness and a newer release.
+/// `compact` drops the words that only add context (`cached`, `available`).
+fn status_tags(app: &App, compact: bool) -> Vec<(Span<'static>, Option<Target>)> {
+    let mut tags = Vec::new();
+    if let Some(v) = &app.update_available {
+        let text = if compact { format!(" ↑ v{v} ") } else { format!(" ↑ v{v} available ") };
+        tags.push((Span::styled(text, accent().add_modifier(Modifier::BOLD)), Some(Target::UpdatePill)));
+    }
+    if let Some(age) = app.cache_age() {
+        match &app.cache_state {
+            CacheState::Offline { .. } => {
+                let text = if compact { format!("offline · {age}") } else { format!("offline · cached {age}") };
+                tags.push((pill(&text, pal().warn), Some(Target::CachePill)));
+            }
+            state => {
+                let lead = if state.is_refreshing() { format!("{} ", spinner(app)) } else { String::new() };
+                let text = if compact { format!(" {lead}{age} ") } else { format!(" {lead}cached {age} ") };
+                tags.push((Span::styled(text, soft()), None));
+            }
+        }
+    }
+    tags
+}
+
+fn draw_status_tags(frame: &mut Frame, app: &App, rule: Rect) {
+    let room = rule.width.saturating_sub(4) as usize;
+    let fits = |tags: &[(Span<'static>, Option<Target>)]| {
+        tags.iter().map(|(s, _)| s.width()).sum::<usize>() + tags.len().saturating_sub(1) <= room
+    };
+    let mut tags = status_tags(app, false);
+    if !fits(&tags) {
+        tags = status_tags(app, true);
+    }
+    while !fits(&tags) && !tags.is_empty() {
+        tags.remove(0);
+    }
+    if tags.is_empty() {
+        return;
+    }
+    // Right-aligned on the rule, one cell in from the edge: `──── ↑ v0.6.0 available ─ offline · … ─`.
+    let total: usize = tags.iter().map(|(s, _)| s.width()).sum::<usize>() + tags.len() - 1;
+    let mut x = rule.x + rule.width.saturating_sub(total as u16 + 2);
+    for (i, (span, target)) in tags.into_iter().enumerate() {
+        if i > 0 {
+            x += 1;
+        }
+        let w = span.width() as u16;
+        let r = Rect { x, y: rule.y, width: w, height: 1 };
+        frame.render_widget(Paragraph::new(Line::from(span)), r);
+        if let Some(t) = target {
+            hit(app, r, t);
+        }
+        x += w;
+    }
+}
+
 fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::new().borders(Borders::BOTTOM).border_style(muted());
     let line_area = block.inner(area);
     frame.render_widget(block, area);
+    if area.height >= 2 {
+        draw_status_tags(frame, app, Rect { y: area.y + area.height - 1, height: 1, ..area });
+    }
     let line_area = Rect {
         x: line_area.x + 1,
         width: line_area.width.saturating_sub(2),
@@ -3905,6 +3964,86 @@ mod tests {
         assert!(top.contains("6 Def") && top.contains("CRON OFF"), "fits at the minimum width: {top}");
     }
 
+    /// The top bar's rule (second row).
+    fn rule(s: &str) -> &str {
+        s.lines().nth(1).unwrap()
+    }
+
+    #[test]
+    fn cached_tag_shows_age_with_a_spinner_while_refreshing() {
+        use crate::app::tests::cached_app;
+        let (app, _) = cached_app();
+        for (w, h) in SIZES {
+            let buf = render_buf(&app, w, h);
+            let s = text(&buf);
+            let r = rule(&s);
+            assert!(r.contains("cached 8m ago") && !r.contains("offline"), "{w}x{h}: {r}");
+            assert!(SPINNER.iter().any(|sp| r.contains(sp)), "spinner while refreshing: {r}");
+            assert!(r.starts_with('─') && r.ends_with('─'), "sits on the rule: {r}");
+            assert_eq!(r.chars().count(), w as usize);
+            // Subtle: plain soft text, no background.
+            let (x, y) = find(&buf, "cached 8m ago").unwrap();
+            assert_eq!(buf[(x, y)].bg, Color::Reset);
+            // The cached data itself is on screen.
+            assert!(s.contains("Week End Gate Pass") || s.contains("Jane Doe"), "{s}");
+        }
+    }
+
+    #[test]
+    fn offline_pill_is_amber_and_clickable() {
+        use crate::app::tests::cached_app;
+        let (mut app, _) = cached_app();
+        app.handle_worker_event(crate::app::WorkerEvent::ReconnectFailed("Rate limited (HTTP 429 on /x): slow down".into()));
+        for (w, h) in SIZES {
+            let buf = render_buf(&app, w, h);
+            let s = text(&buf);
+            let r = rule(&s);
+            assert!(r.contains(" offline · cached 8m ago "), "{w}x{h}: {r}");
+            let (x, y) = find(&buf, "offline · cached").unwrap();
+            assert_eq!(buf[(x, y)].bg, Theme::Default.palette().warn, "amber pill");
+            assert!(footer(&s).contains("Offline"), "{}", footer(&s));
+        }
+        click(&mut app, 80, 24, Target::CachePill);
+        assert!(app.cache_state.is_refreshing(), "clicking the pill retries");
+    }
+
+    #[test]
+    fn fresh_data_has_no_tag_and_update_shows_its_own() {
+        let mut app = populated();
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            assert!(!s.contains("cached") && !s.contains("offline") && !s.contains("available"), "{s}");
+            assert!(rule(&s).chars().all(|c| c == '─'), "a bare rule: {}", rule(&s));
+        }
+        app.update_available = Some("0.6.0".into());
+        for (w, h) in SIZES {
+            let buf = render_buf(&app, w, h);
+            let s = text(&buf);
+            assert!(rule(&s).contains("↑ v0.6.0 available"), "{w}x{h}: {}", rule(&s));
+            let (x, y) = find(&buf, "v0.6.0 available").unwrap();
+            assert_eq!(buf[(x, y)].fg, Theme::Default.palette().accent);
+            assert_eq!(s.lines().next().unwrap(), render(&populated(), w, h).lines().next().unwrap(), "tabs untouched");
+        }
+        click(&mut app, 120, 36, Target::UpdatePill);
+        assert!(app.palette_items().first().is_some_and(|i| i.cmd.title == "Update camu-tui (v0.6.0 available)"));
+    }
+
+    #[test]
+    fn offline_and_update_tags_fit_together_down_to_the_minimum_width() {
+        use crate::app::tests::cached_app;
+        let (mut app, _) = cached_app();
+        app.handle_worker_event(crate::app::WorkerEvent::ReconnectFailed("GET /x failed: timed out".into()));
+        app.update_available = Some("0.6.0".into());
+        for (w, h) in SIZES {
+            let r = rule(&render(&app, w, h)).to_string();
+            assert!(r.contains("v0.6.0 available") && r.contains("offline · cached 8m ago"), "{w}x{h}: {r}");
+            assert_eq!(r.chars().count(), w as usize);
+        }
+        let r = rule(&render(&app, MIN_WIDTH, MIN_HEIGHT)).to_string();
+        assert!(r.contains("offline"), "{r}");
+        assert_eq!(r.chars().count(), MIN_WIDTH as usize, "never overflows: {r}");
+    }
+
     #[test]
     fn defaults_time_selector_renders_as_stepper() {
         let mut app = populated();
@@ -4944,7 +5083,7 @@ mod tests {
             let s = text(&buf);
             assert!(s.contains("commands") && s.contains("›"), "{w}x{h}\n{s}");
             assert!(s.contains("THEME") && s.contains("Theme: Tokyo Night"), "{w}x{h}\n{s}");
-            assert!(s.contains(" of 30"), "match count\n{s}");
+            assert!(s.contains(" of 31"), "match count\n{s}");
             assert!(s.contains("esc close"), "legend\n{s}");
             // `Tokyo` is drawn in the accent colour; the rest of the title isn't.
             let (x, y) = find(&buf, "Tokyo Night").unwrap();
