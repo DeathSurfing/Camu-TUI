@@ -21,6 +21,7 @@ Credentials can be entered in the TUI login screen, loaded from `.env` (see `.en
 ## Headless CLI flags
 
 ```bash
+camu --approve-pending
 camu --cron-status
 camu --cron-enable
 camu --cron-disable

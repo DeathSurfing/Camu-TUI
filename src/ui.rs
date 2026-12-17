@@ -260,7 +260,10 @@ fn draw_apply_form(frame: &mut Frame, area: Rect, app: &App) {
         .planned_passes()
         .map(|p| {
             p.iter()
-                .filter(|item| !(app.skip_existing && item.already_exists))
+                .filter(|item| {
+                    (app.auto_approve && is_parent && item.pending_approval_id.is_some())
+                        || !(app.skip_existing && item.already_exists)
+                })
                 .count()
         })
         .unwrap_or(0);
@@ -291,13 +294,17 @@ fn draw_apply_form(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_plan_preview(frame: &mut Frame, area: Rect, app: &App) {
+    let is_parent = app.ctx.as_ref().is_some_and(|c| c.user_type == "parent");
     match app.planned_passes() {
         Ok(plan) => {
-            let to_submit = plan
+            let to_act = plan
                 .iter()
-                .filter(|p| !(app.skip_existing && p.already_exists))
+                .filter(|p| {
+                    (app.auto_approve && is_parent && p.pending_approval_id.is_some())
+                        || !(app.skip_existing && p.already_exists)
+                })
                 .count();
-            let title = format!(" Planned Passes ({} total, {} to submit) ", plan.len(), to_submit);
+            let title = format!(" Planned Passes ({} total, {} action(s)) ", plan.len(), to_act);
 
             let items: Vec<ListItem> = if plan.is_empty() {
                 vec![ListItem::new(Line::from(Span::styled(
@@ -307,8 +314,10 @@ fn draw_plan_preview(frame: &mut Frame, area: Rect, app: &App) {
             } else {
                 plan.iter()
                     .map(|p| {
-                        let (badge, badge_style) = if p.already_exists && app.skip_existing {
-                            ("SKIP (exists)", Style::default().fg(Color::Yellow))
+                        let (badge, badge_style) = if app.auto_approve && is_parent && p.pending_approval_id.is_some() {
+                            ("APPROVE (SUB)", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+                        } else if p.already_exists && app.skip_existing {
+                            ("SKIP (APPRVD)", Style::default().fg(Color::Yellow))
                         } else if p.already_exists {
                             ("EXISTS", Style::default().fg(Color::LightRed))
                         } else {
@@ -436,7 +445,7 @@ fn draw_passes_tab(frame: &mut Frame, area: Rect, app: &App) {
     .header(header)
     .block(
         Block::default()
-            .title(" Existing Gate Passes — ↑/↓: select • a: Approve • c: Cancel • r: Refresh ")
+            .title(" Existing Gate Passes — ↑/↓: select • a: Approve (or all pending) • A: Approve all • c: Cancel • r: Refresh ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Cyan)),
     )
@@ -641,7 +650,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             "↑/↓: field • ←/→: value/date • Ctrl+S: submit • F1/F2/F3: tabs • Ctrl+L: login • Ctrl+R: refresh • Esc: quit"
         }
         MainTab::ExistingPasses => {
-            "↑/↓ or j/k: select • a: approve • c: cancel • r: refresh • Ctrl+L: login • F1/F2/F3 or 1/2/3: tabs • q: quit"
+            "↑/↓ or j/k: select • a/A: approve pending • c: cancel • r: refresh • Ctrl+L: login • F1/F2/F3: tabs • q: quit"
         }
         MainTab::WeeklyCron => {
             "Space/Enter/t: toggle cron • s: sync form • x: dry-run • r: reload • Ctrl+L: login • F1/F2/F3: tabs • q: quit"

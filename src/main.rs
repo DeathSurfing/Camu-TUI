@@ -28,6 +28,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args: Vec<String> = std::env::args().collect();
 
+    if args.iter().any(|a| a == "--approve-pending") {
+        let lines = cron::approve_all_pending_headless()?;
+        for line in lines {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+
     if args.iter().any(|a| a == "--run-weekly") {
         let dry_run = args.iter().any(|a| a == "--dry-run");
         let lines = cron::run_weekly_batch(dry_run)?;

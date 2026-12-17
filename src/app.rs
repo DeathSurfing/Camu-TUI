@@ -170,6 +170,7 @@ pub struct PlannedPass {
     pub todt_iso: String,
     pub start_date_iso: String,
     pub already_exists: bool,
+    pub pending_approval_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -493,6 +494,13 @@ impl App {
             .filter_map(|r| r.from_date_prefix())
             .collect();
 
+        let pending_by_date = |date_iso: &str| -> Option<String> {
+            self.existing_passes
+                .iter()
+                .find(|r| r.needs_parent_approval() && r.from_date_prefix() == Some(date_iso))
+                .map(|r| r.id.clone())
+        };
+
         match self.apply_mode {
             ApplyMode::SingleSpan => {
                 if start == end && from_t >= to_t {
@@ -500,6 +508,7 @@ impl App {
                 }
                 let start_iso = start.format("%Y-%m-%d").to_string();
                 let already_exists = active_dates.contains(start_iso.as_str());
+                let pending_approval_id = pending_by_date(&start_iso);
                 Ok(vec![PlannedPass {
                     label: format!(
                         "{} ({}) {} → {} ({}) {}",
@@ -514,6 +523,7 @@ impl App {
                     todt_iso: format_camu_iso(end, to_t),
                     start_date_iso: start_iso,
                     already_exists,
+                    pending_approval_id,
                 }])
             }
             ApplyMode::PerDay => {
@@ -526,6 +536,7 @@ impl App {
                     if self.day_filter.matches(cur) {
                         let date_iso = cur.format("%Y-%m-%d").to_string();
                         let already_exists = active_dates.contains(date_iso.as_str());
+                        let pending_approval_id = pending_by_date(&date_iso);
                         items.push(PlannedPass {
                             label: format!(
                                 "{} ({})  {} → {}",
@@ -538,6 +549,7 @@ impl App {
                             todt_iso: format_camu_iso(cur, to_t),
                             start_date_iso: date_iso,
                             already_exists,
+                            pending_approval_id,
                         });
                     }
                     cur += Duration::days(1);
@@ -844,10 +856,16 @@ impl App {
             }
             KeyCode::Char('r') => self.start_refresh(),
             KeyCode::Char('a') => {
-                if let Some(rec) = self.existing_passes.get(self.pass_table_idx).cloned() {
+                if let Some(rec) = self.existing_passes.get(self.pass_table_idx).cloned()
+                    && rec.needs_parent_approval()
+                {
                     self.start_approve_single(rec);
+                } else {
+                    // If user forgot to select the pending row, auto-approve all pending passes
+                    self.start_approve_all_pending();
                 }
             }
+            KeyCode::Char('A') => self.start_approve_all_pending(),
             KeyCode::Char('c') => {
                 if let Some(rec) = self.existing_passes.get(self.pass_table_idx)
                     && rec.is_active()
@@ -1109,6 +1127,39 @@ impl App {
 
             for (idx, item) in plan.iter().enumerate() {
                 let done = idx + 1;
+                if auto_approve && let Some(ref pending_id) = item.pending_approval_id {
+                    match client.approve_gatepass(&ctx, pending_id) {
+                        Ok(_) => {
+                            approved += 1;
+                            let _ = tx.send(WorkerEvent::BatchLog {
+                                done,
+                                total,
+                                entry: LogEntry {
+                                    kind: LogKind::Success,
+                                    text: format!(
+                                        "APPR {} — approved existing pending pass ({pending_id})",
+                                        item.start_date_iso
+                                    ),
+                                },
+                            });
+                        }
+                        Err(err) => {
+                            failed += 1;
+                            let _ = tx.send(WorkerEvent::BatchLog {
+                                done,
+                                total,
+                                entry: LogEntry {
+                                    kind: LogKind::Error,
+                                    text: format!(
+                                        "FAIL {} — approve existing pass ({pending_id}) failed: {err}",
+                                        item.start_date_iso
+                                    ),
+                                },
+                            });
+                        }
+                    }
+                    continue;
+                }
                 if skip_existing && item.already_exists {
                     skipped += 1;
                     let _ = tx.send(WorkerEvent::BatchLog {
@@ -1116,7 +1167,7 @@ impl App {
                         total,
                         entry: LogEntry {
                             kind: LogKind::Skipped,
-                            text: format!("SKIP {} — active pass already exists", item.start_date_iso),
+                            text: format!("SKIP {} — approved pass already exists", item.start_date_iso),
                         },
                     });
                     continue;
@@ -1255,7 +1306,7 @@ impl App {
             self.status_banner = "Parent login is required to approve gate passes.".to_string();
             return;
         }
-        if rec.prnt_ap == "APPRVD" || rec.status != "SUB" {
+        if !rec.needs_parent_approval() {
             self.status_banner = format!("Gate pass {} is already '{}'.", rec.id, rec.status);
             return;
         }
@@ -1272,6 +1323,56 @@ impl App {
                     kind: LogKind::Error,
                     text: format!("Failed approving {}: {e}", rec.id),
                 },
+            };
+            let refreshed = client.list_gatepasses(&ctx.stu_id).ok();
+            let _ = tx.send(WorkerEvent::ActionDone {
+                entry,
+                refreshed_passes: refreshed,
+            });
+        });
+    }
+
+    fn start_approve_all_pending(&mut self) {
+        let (Some(client), Some(ctx)) = (self.client.clone(), self.ctx.clone()) else {
+            return;
+        };
+        if ctx.user_type != "parent" {
+            self.status_banner = "Parent login is required to approve gate passes.".to_string();
+            return;
+        }
+        let pending: Vec<GatepassRecord> = self
+            .existing_passes
+            .iter()
+            .filter(|r| r.needs_parent_approval())
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            self.status_banner = "No pending gate passes awaiting parent approval.".to_string();
+            return;
+        }
+        let count = pending.len();
+        self.busy = true;
+        self.status_banner = format!("Approving {count} pending gate pass(es)...");
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let mut ok_count = 0usize;
+            let mut fail_count = 0usize;
+            for rec in pending {
+                match client.approve_gatepass(&ctx, &rec.id) {
+                    Ok(_) => ok_count += 1,
+                    Err(_) => fail_count += 1,
+                }
+            }
+            let entry = if fail_count == 0 {
+                LogEntry {
+                    kind: LogKind::Success,
+                    text: format!("Approved all {ok_count} pending gate pass(es)."),
+                }
+            } else {
+                LogEntry {
+                    kind: LogKind::Error,
+                    text: format!("Approved {ok_count} pending pass(es), {fail_count} failed."),
+                }
             };
             let refreshed = client.list_gatepasses(&ctx.stu_id).ok();
             let _ = tx.send(WorkerEvent::ActionDone {

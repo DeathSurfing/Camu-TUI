@@ -98,6 +98,14 @@ impl GatepassRecord {
     pub fn is_active(&self) -> bool {
         !matches!(self.status.as_str(), "CNCL" | "REJ" | "EXP")
     }
+
+    pub fn needs_parent_approval(&self) -> bool {
+        self.is_gatepass
+            && !self.id.is_empty()
+            && !matches!(self.status.as_str(), "CNCL" | "EXP" | "REJ" | "CMPT")
+            && !self.is_wdn_a
+            && (self.prnt_ap == "SUB" || (self.prnt_ap.is_empty() && self.status == "SUB"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -585,5 +593,22 @@ mod tests {
         assert_eq!(v["passTy"], "WEEK_END_PASS");
         assert_eq!(v["GateOutPass"], true);
         assert_eq!(v["timezoneOffSet"], 330);
+    }
+
+    #[test]
+    fn detects_pending_parent_approval() {
+        let mut rec: GatepassRecord = serde_json::from_value(json!({
+            "_id": "abc",
+            "isGatepass": true,
+            "status": "SUB",
+            "prntAp": "SUB",
+            "isPrtA": true,
+            "isWdnA": false
+        }))
+        .unwrap();
+        assert!(rec.needs_parent_approval());
+        rec.prnt_ap = "APPRVD".into();
+        rec.status = "APPRVD".into();
+        assert!(!rec.needs_parent_approval());
     }
 }

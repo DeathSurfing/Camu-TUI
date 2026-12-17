@@ -355,6 +355,11 @@ pub fn run_weekly_batch(dry_run: bool) -> Result<Vec<String>, String> {
         .filter(|r| r.is_active())
         .filter_map(|r| r.from_date_prefix().map(|s| s.to_string()))
         .collect();
+    let pending_by_date: std::collections::HashMap<String, String> = existing
+        .iter()
+        .filter(|r| r.needs_parent_approval())
+        .filter_map(|r| r.from_date_prefix().map(|d| (d.to_string(), r.id.clone())))
+        .collect();
     let mut existing_ids: HashSet<String> = existing
         .iter()
         .filter(|r| !r.id.is_empty())
@@ -382,9 +387,35 @@ pub fn run_weekly_batch(dry_run: bool) -> Result<Vec<String>, String> {
 
     for date in dates {
         let date_str = date.format("%Y-%m-%d").to_string();
+        if auto_approve && let Some(pending_id) = pending_by_date.get(&date_str) {
+            if dry_run {
+                lines.push(format!(
+                    "  WOULD APPROVE {date_str} ({}) — existing pending pass ({pending_id})",
+                    date.format("%a")
+                ));
+            } else {
+                match client.approve_gatepass(&ctx, pending_id) {
+                    Ok(_) => {
+                        approved += 1;
+                        lines.push(format!(
+                            "  APPR {date_str} ({}) — approved existing pending pass ({pending_id})",
+                            date.format("%a")
+                        ));
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        lines.push(format!(
+                            "  FAIL {date_str} ({}) — approve pending ({pending_id}) failed: {e}",
+                            date.format("%a")
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
         if cfg.skip_existing && active_dates.contains(&date_str) {
             skipped += 1;
-            lines.push(format!("  SKIP {date_str} ({}) — active pass already exists", date.format("%a")));
+            lines.push(format!("  SKIP {date_str} ({}) — approved pass already exists", date.format("%a")));
             continue;
         }
         let frdt_iso = format_camu_iso(date, from_t);
@@ -461,6 +492,48 @@ pub fn run_weekly_batch(dry_run: bool) -> Result<Vec<String>, String> {
         ));
         for l in &lines {
             append_log_line(l);
+        }
+    }
+    Ok(lines)
+}
+
+pub fn approve_all_pending_headless() -> Result<Vec<String>, String> {
+    if let Ok(p) = creds_path()
+        && p.is_file()
+    {
+        let _ = dotenvy::from_path(p);
+    }
+    let cfg = load_config();
+    let base_url = std::env::var("CAMU_BASE_URL").unwrap_or_else(|_| cfg.base_url.clone());
+    let email = std::env::var("CAMU_EMAIL")
+        .or_else(|_| std::env::var("CAMU_PARENT_EMAIL"))
+        .map_err(|_| "Missing CAMU_EMAIL. Sign in via `camu` first.".to_string())?;
+    let password = std::env::var("CAMU_PASSWORD")
+        .or_else(|_| std::env::var("CAMU_PARENT_PASSWORD"))
+        .map_err(|_| "Missing CAMU_PASSWORD. Sign in via `camu` first.".to_string())?;
+
+    let mut client = CamuClient::new(&base_url)?;
+    let ctx = client.login(&email, &password)?;
+    if ctx.user_type != "parent" {
+        return Err(format!("Parent login required to approve (got role={}).", ctx.user_type));
+    }
+
+    let pending: Vec<_> = client
+        .list_gatepasses(&ctx.stu_id)?
+        .into_iter()
+        .filter(|r| r.needs_parent_approval())
+        .collect();
+
+    if pending.is_empty() {
+        return Ok(vec!["No pending gate passes awaiting parent approval.".to_string()]);
+    }
+
+    let mut lines = Vec::new();
+    for rec in pending {
+        let date = rec.from_date_prefix().unwrap_or(&rec.frdt);
+        match client.approve_gatepass(&ctx, &rec.id) {
+            Ok(_) => lines.push(format!("APPROVED {date} ({})", rec.id)),
+            Err(e) => lines.push(format!("FAILED   {date} ({}): {e}", rec.id)),
         }
     }
     Ok(lines)
