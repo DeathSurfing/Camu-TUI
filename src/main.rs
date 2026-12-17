@@ -1,14 +1,21 @@
 mod academics;
 mod api;
 mod app;
+mod bar;
 mod clipboard;
 mod config;
 mod cron;
+mod hitmap;
 mod leave;
+mod palette;
+mod theme;
 mod ui;
 
 use app::App;
-use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind};
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind,
+    MouseButton, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use ratatui::Terminal;
@@ -31,6 +38,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let args: Vec<String> = std::env::args().collect();
+
+    // Status-bar feed: always one quick line (or JSON / SwiftBar), never a crash.
+    if bar::is_invocation(&args) {
+        let (out, code) = bar::run(&args[1..]);
+        if code == 0 {
+            println!("{out}");
+        } else {
+            eprintln!("{out}");
+        }
+        std::process::exit(code);
+    }
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print!("{HELP}");
@@ -151,7 +169,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     install_panic_hook();
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -173,6 +191,15 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, force_login: 
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
                 Event::Paste(text) => app.handle_paste(&text),
+                // Clicks and the wheel only: pointer moves / drags would just redraw for nothing.
+                Event::Mouse(mouse)
+                    if matches!(
+                        mouse.kind,
+                        MouseEventKind::Down(MouseButton::Left) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    ) =>
+                {
+                    app.handle_mouse(mouse)
+                }
                 _ => {}
             }
         }
@@ -182,7 +209,7 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, force_login: 
 
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), DisableBracketedPaste, LeaveAlternateScreen)?;
+    execute!(terminal.backend_mut(), DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen)?;
     terminal.show_cursor()?;
     Ok(())
 }
@@ -191,7 +218,7 @@ fn install_panic_hook() {
     let original = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen);
         original(info);
     }));
 }
@@ -205,6 +232,17 @@ USAGE
 VIEWS (1–6, F1–F6 or tab / shift+tab)
   1 Run · 2 Passes · 3 Leave · 4 Timetable · 5 Attendance · 6 Defaults      press ? in any view for its keys
 
+COMMAND PALETTE (ctrl+p)
+  Fuzzy-search every view and action: type a few letters (`tokyo`, `os att`, `cron`), ↑/↓ or tab to pick,
+  ↵ runs it, esc or ctrl+p closes. Covers views, run / approve / reset dates, Apply OD · Medical · Leave,
+  Day/Week and today, the cron toggle and dry run, all six themes, each attendance subject (opens its log),
+  refresh, sign in, help and quit.
+
+MOUSE
+  Click tabs, the CRON pill, rows, checkboxes, ‹ › / ◂ ▸ steppers, Day · Week, ▶ Run / ▶ Apply and modal
+  buttons; click a selected subject / week day / absent class again to open it; click outside a dialog to
+  close it; the wheel scrolls lists, logs and the palette. Hold shift (option on macOS) to select text.
+
 TIMETABLE
   4 Timetable → w toggles the Day timeline ↔ the Week grid (Mon–Sat, plus Sun when it has classes).
   ←/→ ±1 day (crosses into the next/previous week), [ ] or shift+←/→ ±1 week, t today, r refresh.
@@ -215,6 +253,19 @@ LEAVE / OD
   set the dates (←/→ ±1 day, shift ±7, e types one), type or paste (cmd/ctrl+v) a reason,
   then ↵ on ▶ Apply or ctrl+s.  ↓ past Apply (or l) browses recent leaves; c cancels a submitted one.
   Quick OD: 5 Attendance → ↵ on a subject → ↵ on an absent class.
+
+STATUS BAR  (macOS menu bar · SketchyBar · SwiftBar / xbar · tmux)
+  camu bar                  one line: `Next: Operating Systems in 14m · LH-204 | Att: 81.4%`
+  camu bar --json           JSON (text, state, class, attendance, pending_passes, cached, updated_at)
+  camu bar --swiftbar       SwiftBar / xbar plugin output (title + today's periods dropdown)
+  camu bar --ttl SECS       refresh MyCamu at most once per SECS (default 300; cached in bar-cache.json)
+  camu bar --no-cache       refresh now (reuses the saved session)      also: camu --bar …
+    tmux:       set -g status-right '#(camu bar)'   ·   set -g status-interval 30
+    SwiftBar:   ~/SwiftBar/camu.1m.sh  →  #!/bin/sh  +  exec camu bar --swiftbar
+
+THEMES
+  6 Defaults → Theme: Default · Tokyo Night · Catppuccin Mocha · Gruvbox · Nord · Minimal Mono
+  (←/→ or ↵ cycles; the whole TUI recolours live and the choice is saved to config.json)
 
 HEADLESS
   --approve-pending         approve every pending (SUB) gate pass

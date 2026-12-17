@@ -3,6 +3,8 @@ use crate::academics::{
     WeekTimetable, week_monday,
 };
 use crate::clipboard;
+use crate::hitmap::{HitMap, ScrollZone, Target};
+use crate::palette::{self, CommandId, CommandPalette, PaletteItem};
 use crate::leave::{
     LeaveApplyPayload, LeaveRecord, LeaveScope, LeaveSpan, LeaveType, MatchHow, Session, build_leave_payload,
     default_leave_index, match_periods, try_leave_payload,
@@ -14,8 +16,8 @@ use crate::api::{
 use crate::config::{self, ApplyMode, Config, MAX_RANGE_DAYS};
 use crate::cron::{self, CronStatus};
 use chrono::{Duration, Local, NaiveDate, NaiveDateTime, NaiveTime};
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use std::cell::Cell;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -246,13 +248,14 @@ pub enum DefaultsField {
     AutoApprove,
     SkipExisting,
     MinAttendance,
+    Theme,
     Cron,
     DryRun,
     CronLog,
 }
 
 impl DefaultsField {
-    pub const SETTINGS: [DefaultsField; 10] = [
+    pub const SETTINGS: [DefaultsField; 11] = [
         DefaultsField::PassType,
         DefaultsField::RangeDays,
         DefaultsField::FromTime,
@@ -263,6 +266,7 @@ impl DefaultsField {
         DefaultsField::AutoApprove,
         DefaultsField::SkipExisting,
         DefaultsField::MinAttendance,
+        DefaultsField::Theme,
     ];
     pub const CRON: [DefaultsField; 3] = [DefaultsField::Cron, DefaultsField::DryRun, DefaultsField::CronLog];
 
@@ -282,6 +286,7 @@ impl DefaultsField {
             DefaultsField::AutoApprove => "Auto-approve",
             DefaultsField::SkipExisting => "Skip duplicates",
             DefaultsField::MinAttendance => "Min attendance",
+            DefaultsField::Theme => "Theme",
             DefaultsField::Cron => "Cron job",
             DefaultsField::DryRun => "Dry run",
             DefaultsField::CronLog => "Recent log",
@@ -692,6 +697,12 @@ pub struct App {
     pub show_help: bool,
     pub status: Status,
     pub toast: Option<Toast>,
+    /// The `ctrl+p` command palette, when open.
+    pub palette: Option<CommandPalette>,
+    /// Result rows that fit in the palette (written by the renderer).
+    pub palette_capacity: Cell<usize>,
+    /// Clickable regions of the last frame (rebuilt by `ui::draw`).
+    pub hits: RefCell<HitMap>,
 
     // Login (cursor-aware `tui-input` fields)
     pub base_url: Input,
@@ -723,6 +734,14 @@ pub struct App {
     pub progress_done: usize,
     pub progress_total: usize,
     pub run_log: Vec<LogEntry>,
+    /// First visible plan row (scroll wheel).
+    pub plan_scroll: usize,
+    /// Plan rows that fit on screen (written by the renderer).
+    pub plan_capacity: Cell<usize>,
+    /// Run-log lines scrolled up from the newest (0 = pinned to the bottom).
+    pub run_log_scroll: usize,
+    /// Run-log lines that fit on screen (written by the renderer).
+    pub run_log_capacity: Cell<usize>,
 
     // Passes view
     pub pass_idx: usize,
@@ -841,6 +860,9 @@ impl App {
                 tone: Tone::Info,
             },
             toast: None,
+            palette: None,
+            palette_capacity: Cell::new(usize::MAX),
+            hits: RefCell::new(HitMap::default()),
             base_url: Input::new(init.base_url),
             email: Input::new(init.email),
             password: Input::new(init.password),
@@ -864,6 +886,10 @@ impl App {
             progress_done: 0,
             progress_total: 0,
             run_log: Vec::new(),
+            plan_scroll: 0,
+            plan_capacity: Cell::new(usize::MAX),
+            run_log_scroll: 0,
+            run_log_capacity: Cell::new(usize::MAX),
             pass_idx: 0,
             confirm_cancel: None,
             defaults_field: DefaultsField::PassType,
@@ -1432,6 +1458,12 @@ impl App {
 
     pub fn handle_paste(&mut self, text: &str) {
         let clean = normalize_paste(text);
+        if let Some(p) = self.palette.as_mut() {
+            insert_str(&mut p.input, clean.trim());
+            p.selected = 0;
+            p.scroll = 0;
+            return;
+        }
         if let Some(form) = self.od.as_mut() {
             if !form.submitting {
                 form.focus = OdFocus::Reason;
@@ -1470,6 +1502,10 @@ impl App {
             self.should_quit = true;
             return;
         }
+        if ctrl && key.code == KeyCode::Char('p') && self.screen == Screen::Main {
+            self.toggle_palette();
+            return;
+        }
         if self.show_help {
             self.show_help = false;
             return;
@@ -1483,6 +1519,9 @@ impl App {
                 _ => {}
             }
         }
+        if self.palette.is_some() {
+            return self.handle_palette_key(key);
+        }
         match self.screen {
             Screen::Login => self.handle_login_key(key),
             Screen::Main => self.handle_main_key(key),
@@ -1491,6 +1530,9 @@ impl App {
 
     /// The text field that has focus, and whether it holds a secret.
     fn focused_input(&self) -> Option<(&Input, bool)> {
+        if let Some(p) = &self.palette {
+            return Some((&p.input, false));
+        }
         if self.screen == Screen::Login {
             return match self.login_field {
                 LoginField::BaseUrl => Some((&self.base_url, false)),
@@ -1756,19 +1798,7 @@ impl App {
             KeyCode::Right | KeyCode::Char('l') => self.tt_step(if shift { 7 } else { 1 }),
             KeyCode::Char('[') => self.tt_step(-7),
             KeyCode::Char(']') => self.tt_step(7),
-            KeyCode::Char('t') => {
-                let today = self.now().date();
-                if self.tt_date != today {
-                    let week_changed = week_monday(today) != week_monday(self.tt_date);
-                    self.tt_date = today;
-                    self.tt_nav_at = None;
-                    self.tt_autoscroll();
-                    if week_changed {
-                        self.wk_autoscroll();
-                    }
-                    self.request_timetable(false);
-                }
-            }
+            KeyCode::Char('t') => self.tt_jump_today(),
             KeyCode::Char('r') => self.request_timetable(true),
             _ if self.tt_mode == TtMode::Week => self.handle_week_key(key),
             KeyCode::PageUp => self.tt_step(-7),
@@ -1781,6 +1811,21 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => self.tt_scroll = self.tt_scroll.saturating_sub(1),
             KeyCode::Home | KeyCode::Char('g') => self.tt_scroll = 0,
             _ => {}
+        }
+    }
+
+    /// `t`: back to today (and its week).
+    fn tt_jump_today(&mut self) {
+        let today = self.now().date();
+        if self.tt_date != today {
+            let week_changed = week_monday(today) != week_monday(self.tt_date);
+            self.tt_date = today;
+            self.tt_nav_at = None;
+            self.tt_autoscroll();
+            if week_changed {
+                self.wk_autoscroll();
+            }
+            self.request_timetable(false);
         }
     }
 
@@ -3043,6 +3088,11 @@ impl App {
                 self.config.skip_existing = !self.config.skip_existing;
                 self.persist_config("skip duplicates");
             }
+            DefaultsField::Theme => {
+                self.config.theme = if delta >= 0 { self.config.theme.next() } else { self.config.theme.prev() };
+                let label = self.config.theme.label();
+                self.persist_config(&format!("theme · {label}"));
+            }
             DefaultsField::FromTime => self.adjust_time(DefaultsField::FromTime, |t| config::step_time(t, 30, delta)),
             DefaultsField::ToTime => self.adjust_time(DefaultsField::ToTime, |t| config::step_time(t, 30, delta)),
             DefaultsField::Reason => self.activate_default(),
@@ -3254,6 +3304,7 @@ impl App {
 
         self.busy = true;
         self.show_run_log = true;
+        self.run_log_scroll = 0;
         self.progress_done = 0;
         self.progress_total = total;
         self.run_log = vec![LogEntry::new(
@@ -3397,6 +3448,539 @@ impl App {
         thread::spawn(move || {
             let _ = tx.send(WorkerEvent::CronDryRunDone(cron::run_weekly_batch(true)));
         });
+    }
+}
+
+// ───────────────────────────── command palette ─────────────────────────────
+
+impl App {
+    /// `ctrl+p`: opens the palette (closing help / an inline edit), or closes it.
+    fn toggle_palette(&mut self) {
+        if self.palette.take().is_some() {
+            return;
+        }
+        if self.confirm_cancel.is_some() || self.confirm_leave_cancel.is_some() || self.od.is_some() {
+            self.toast(Tone::Info, "Close this dialog first (esc).");
+            return;
+        }
+        self.show_help = false;
+        self.editing = None;
+        self.palette = Some(CommandPalette::default());
+    }
+
+    /// Every command the palette offers right now.
+    pub fn palette_catalog(&self) -> Vec<palette::Command> {
+        palette::catalog(self)
+    }
+
+    /// The palette's results for its current query, best first.
+    pub fn palette_items(&self) -> Vec<PaletteItem> {
+        let query = self.palette.as_ref().map(|p| p.input.value().to_string()).unwrap_or_default();
+        palette::filter(self.palette_catalog(), &query)
+    }
+
+    fn clamp_palette(&mut self) {
+        let len = self.palette_items().len();
+        let cap = self.palette_capacity.get();
+        if let Some(p) = self.palette.as_mut() {
+            p.clamp(len, cap);
+        }
+    }
+
+    /// Moves the highlight by `delta` rows; `wrap` cycles past either end.
+    fn palette_move(&mut self, delta: isize, wrap: bool) {
+        let len = self.palette_items().len();
+        if let Some(p) = self.palette.as_mut()
+            && len > 0
+        {
+            let next = p.selected as isize + delta;
+            p.selected = if wrap {
+                next.rem_euclid(len as isize) as usize
+            } else {
+                next.clamp(0, len as isize - 1) as usize
+            };
+        }
+        self.clamp_palette();
+    }
+
+    fn handle_palette_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let page = self.palette_capacity.get().clamp(1, 100) as isize;
+        match key.code {
+            KeyCode::Esc => self.palette = None,
+            KeyCode::Enter => {
+                let selected = self.palette.as_ref().map_or(0, |p| p.selected);
+                self.palette_run(selected);
+            }
+            KeyCode::Up | KeyCode::BackTab => self.palette_move(-1, true),
+            KeyCode::Down | KeyCode::Tab => self.palette_move(1, true),
+            KeyCode::Char('n') if ctrl => self.palette_move(1, true),
+            KeyCode::PageUp => self.palette_move(-page, false),
+            KeyCode::PageDown => self.palette_move(page, false),
+            _ => {
+                if let Some(p) = self.palette.as_mut() {
+                    let before = p.input.value().to_string();
+                    edit_input(&mut p.input, key);
+                    if p.input.value() != before {
+                        p.selected = 0;
+                        p.scroll = 0;
+                    }
+                }
+                self.clamp_palette();
+            }
+        }
+    }
+
+    /// Closes the palette and runs result `index` (nothing if there is no such row).
+    fn palette_run(&mut self, index: usize) {
+        let item = self.palette_items().into_iter().nth(index);
+        self.palette = None;
+        if let Some(item) = item {
+            self.run_command(item.cmd.id);
+        }
+    }
+
+    /// Runs a palette command.
+    pub fn run_command(&mut self, id: CommandId) {
+        match id {
+            CommandId::GoTo(v) => self.switch_view(v),
+            CommandId::RunBatch => {
+                self.switch_view(View::Run);
+                self.run_field = RunField::Run;
+                self.start_batch_apply();
+            }
+            CommandId::ApproveAll => {
+                self.switch_view(View::Passes);
+                if self.client.is_none() {
+                    self.toast(Tone::Warn, "Sign in first (ctrl+l).");
+                } else if self.busy {
+                    self.toast(Tone::Info, "Busy — try again in a moment.");
+                } else {
+                    self.start_approve_all_pending();
+                }
+            }
+            CommandId::ResetDates => {
+                self.switch_view(View::Run);
+                self.reset_dates();
+                self.show_run_log = false;
+                self.plan_scroll = 0;
+                self.toast(Tone::Success, "Dates reset to your defaults");
+                self.set_status(Tone::Info, "Dates reset to your defaults.");
+            }
+            CommandId::ApplyLeave(kind) => {
+                self.switch_view(View::Leave);
+                match kind.index_in(&self.leave_choices()) {
+                    Some(i) => {
+                        self.lv.type_idx = Some(i);
+                        self.lv.error = None;
+                        self.lv.field = LeaveField::Reason;
+                        let label = self.lv_leave().label().to_string();
+                        self.set_status(Tone::Info, format!("{label} · type a reason, then ctrl+s applies"));
+                    }
+                    None => {
+                        self.lv.field = LeaveField::Type;
+                        self.toast(Tone::Warn, format!("No {} type on this account.", kind.label()));
+                    }
+                }
+            }
+            CommandId::ToggleTimetableMode => {
+                self.switch_view(View::Timetable);
+                self.tt_set_mode(match self.tt_mode {
+                    TtMode::Day => TtMode::Week,
+                    TtMode::Week => TtMode::Day,
+                });
+            }
+            CommandId::TimetableToday => {
+                self.switch_view(View::Timetable);
+                self.tt_jump_today();
+            }
+            CommandId::ToggleCron => {
+                self.switch_view(View::Defaults);
+                self.defaults_field = DefaultsField::Cron;
+                self.toggle_cron();
+            }
+            CommandId::CronDryRun => {
+                self.switch_view(View::Defaults);
+                self.defaults_field = DefaultsField::DryRun;
+                self.start_cron_dry_run();
+            }
+            CommandId::SetTheme(t) => {
+                self.config.theme = t;
+                self.persist_config(&format!("theme · {}", t.label()));
+            }
+            CommandId::OpenSubject(i) => {
+                self.switch_view(View::Attendance);
+                let len = self.att.as_ref().map_or(0, |a| a.subjects.len());
+                if i < len {
+                    self.att_idx = i;
+                    self.att_log = None;
+                    self.open_attendance_log();
+                }
+            }
+            CommandId::Refresh => {
+                if self.client.is_none() {
+                    self.toast(Tone::Warn, "Not signed in — press ctrl+l.");
+                    return;
+                }
+                if !self.busy {
+                    self.start_refresh();
+                }
+                match self.view {
+                    View::Timetable => self.request_timetable(true),
+                    View::Attendance if self.att_log.is_some() => self.request_attendance_log(true),
+                    View::Attendance => {
+                        self.att_log_cache.clear();
+                        self.request_attendance();
+                    }
+                    View::Leave => self.lv_refresh(),
+                    _ => {}
+                }
+            }
+            CommandId::SignIn => {
+                if self.busy {
+                    self.toast(Tone::Info, "Busy — try again in a moment.");
+                    return;
+                }
+                self.screen = Screen::Login;
+                self.login_error = None;
+                self.login_field = if self.cookie_mode { LoginField::Cookie } else { LoginField::Email };
+            }
+            CommandId::ToggleHelp => self.show_help = !self.show_help,
+            CommandId::Quit => self.should_quit = true,
+        }
+    }
+}
+
+// ───────────────────────────── mouse ─────────────────────────────
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+impl App {
+    /// Left clicks and the scroll wheel; everything else (moves, drags, other buttons) is ignored.
+    pub fn handle_mouse(&mut self, ev: MouseEvent) {
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => self.handle_click(ev.column, ev.row),
+            MouseEventKind::ScrollUp => self.handle_scroll(ev.column, ev.row, -1),
+            MouseEventKind::ScrollDown => self.handle_scroll(ev.column, ev.row, 1),
+            _ => {}
+        }
+    }
+
+    fn handle_click(&mut self, x: u16, y: u16) {
+        let target = self.hits.borrow().hit(x, y);
+        // Modals first, top to bottom.
+        if self.palette.is_some() {
+            match target {
+                Some(Target::PaletteRow(i)) => self.palette_run(i),
+                Some(Target::Backdrop) | None => self.palette = None,
+                _ => {}
+            }
+            return;
+        }
+        if self.show_help {
+            if target != Some(Target::ModalBody) {
+                self.show_help = false;
+            }
+            return;
+        }
+        if self.screen == Screen::Login {
+            return self.click_login(target);
+        }
+        if let Some(rec) = self.confirm_leave_cancel.clone() {
+            match target {
+                Some(Target::ConfirmYes) => {
+                    self.confirm_leave_cancel = None;
+                    self.start_leave_cancel(rec);
+                }
+                Some(Target::ModalBody) => {}
+                _ => {
+                    self.confirm_leave_cancel = None;
+                    self.set_status(Tone::Info, "Kept the leave.");
+                }
+            }
+            return;
+        }
+        if let Some(rec) = self.confirm_cancel.clone() {
+            match target {
+                Some(Target::ConfirmYes) => {
+                    self.confirm_cancel = None;
+                    self.start_cancel(rec.id);
+                }
+                Some(Target::ModalBody) => {}
+                _ => {
+                    self.confirm_cancel = None;
+                    self.set_status(Tone::Info, "Kept the pass.");
+                }
+            }
+            return;
+        }
+        if self.od.is_some() {
+            return self.click_od(target);
+        }
+        let Some(target) = target else {
+            return;
+        };
+        // Clicking anywhere but the open inline editor cancels it.
+        if self.editing.is_some() {
+            if target == Target::EditInput {
+                return;
+            }
+            self.editing = None;
+        }
+        self.click_main(target);
+    }
+
+    fn click_login(&mut self, target: Option<Target>) {
+        if self.busy {
+            return;
+        }
+        match target {
+            Some(Target::LoginField(f)) => {
+                if !LoginField::fields(self.cookie_mode).contains(&f) {
+                    return;
+                }
+                self.login_field = f;
+                match f {
+                    LoginField::Remember => self.remember_creds = !self.remember_creds,
+                    LoginField::Submit => self.submit_login(),
+                    _ => {}
+                }
+            }
+            Some(Target::LoginCookieToggle) => {
+                self.cookie_mode = !self.cookie_mode;
+                self.login_error = None;
+                self.login_field = if self.cookie_mode { LoginField::Cookie } else { LoginField::Email };
+            }
+            _ => {}
+        }
+    }
+
+    fn close_od(&mut self) {
+        let submitting = self.od.as_ref().is_some_and(|f| f.submitting);
+        self.od = None;
+        if submitting {
+            self.set_status(Tone::Info, "Still applying in the background — you'll get a toast.");
+        } else {
+            self.set_status(Tone::Info, "Closed without applying.");
+        }
+    }
+
+    fn click_od(&mut self, target: Option<Target>) {
+        let submitting = self.od.as_ref().is_some_and(|f| f.submitting);
+        match target {
+            Some(Target::Backdrop | Target::OdClose) | None => self.close_od(),
+            _ if submitting => {}
+            Some(Target::OdLeaveStep(d)) => self.cycle_leave(d),
+            Some(Target::OdPeriod(i)) => {
+                if let Some(form) = self.od.as_mut() {
+                    form.focus = OdFocus::Periods;
+                    form.cursor = i;
+                    match form.selected.binary_search(&i) {
+                        Ok(pos) => {
+                            form.selected.remove(pos);
+                        }
+                        Err(pos) => form.selected.insert(pos, i),
+                    }
+                    form.error = None;
+                }
+            }
+            Some(Target::OdReason) => {
+                if let Some(form) = self.od.as_mut() {
+                    form.focus = OdFocus::Reason;
+                }
+            }
+            Some(Target::OdApply) => self.submit_od(),
+            _ => {}
+        }
+    }
+
+    fn click_main(&mut self, target: Target) {
+        let busy = self.busy;
+        match target {
+            Target::Tab(v) => self.switch_view(v),
+            Target::CronPill => {
+                self.switch_view(View::Defaults);
+                self.defaults_field = DefaultsField::Cron;
+            }
+            // 1 Run
+            Target::RunField(f) => self.run_field = f,
+            Target::RunStep(f, d) if !busy => {
+                self.run_field = f;
+                self.step_date(d);
+            }
+            Target::RunButton => {
+                self.run_field = RunField::Run;
+                self.start_batch_apply();
+            }
+            Target::RunEditDefaults => self.switch_view(View::Defaults),
+            Target::RunBackToPlan if !busy => self.show_run_log = false,
+            // 2 Passes
+            Target::PassRow(i) => self.pass_idx = i.min(self.passes.len().saturating_sub(1)),
+            // 3 Leave
+            Target::LeaveRow(f) => self.lv.field = f,
+            Target::LeaveStep(f, d) => {
+                self.lv.field = f;
+                match f {
+                    LeaveField::Type => self.lv_cycle_type(d as isize),
+                    LeaveField::Scope => self.lv_cycle_scope(d as isize),
+                    LeaveField::Session => self.lv.session = self.lv.session.toggle(),
+                    f if f.is_date() => self.lv_step_date(f, d),
+                    _ => {}
+                }
+            }
+            Target::LeavePeriod(i) => {
+                self.lv.field = LeaveField::Periods;
+                self.lv.cursor = i;
+                self.lv_toggle_period();
+            }
+            Target::LeaveSubmit => {
+                self.lv.field = LeaveField::Submit;
+                self.submit_leave_form();
+            }
+            Target::LeaveRecent(i) if !self.leaves.is_empty() => {
+                self.lv.field = LeaveField::Recent;
+                self.lv.recent_idx = i.min(self.leaves.len() - 1);
+            }
+            // 4 Timetable
+            Target::TtStep(d) => self.tt_step(if self.tt_mode == TtMode::Week { d * 7 } else { d }),
+            Target::TtMode(m) if m != self.tt_mode => self.tt_set_mode(m),
+            Target::TtMode(_) | Target::TtToggle => self.tt_set_mode(match self.tt_mode {
+                TtMode::Day => TtMode::Week,
+                TtMode::Week => TtMode::Day,
+            }),
+            Target::WeekDay(d) if d == self.tt_date => self.tt_set_mode(TtMode::Day),
+            Target::WeekDay(d) => self.tt_step((d - self.tt_date).num_days()),
+            Target::TtOpenDay => self.tt_set_mode(TtMode::Day),
+            // 5 Attendance
+            Target::Subject(i) if i == self.att_idx => self.open_attendance_log(),
+            Target::Subject(i) => self.att_idx = i,
+            Target::LogBack => self.att_log = None,
+            Target::LogFilter(f) => {
+                if let Some(log) = self.att_log.as_mut() {
+                    log.filter = f;
+                    log.scroll = 0;
+                    log.selected = 0;
+                }
+            }
+            Target::LogRow(i) => {
+                if self.att_log.as_ref().is_some_and(|l| l.selected == i) {
+                    self.open_od();
+                } else if let Some(log) = self.att_log.as_mut() {
+                    log.selected = i;
+                    self.clamp_log_selection();
+                }
+            }
+            // 6 Defaults
+            Target::DefaultsRow(f) if f != self.defaults_field || busy => self.defaults_field = f,
+            Target::DefaultsRow(f) if !f.is_time() => self.activate_default(),
+            Target::DefaultsStep(f, d) => {
+                self.defaults_field = f;
+                if !busy {
+                    self.adjust_default(d);
+                }
+            }
+            Target::DefaultsToggle(f) => {
+                self.defaults_field = f;
+                match f {
+                    DefaultsField::Cron => self.toggle_cron(),
+                    _ if !busy => self.adjust_default(1),
+                    _ => {}
+                }
+            }
+            Target::DefaultsMeridiem(f) if !busy => {
+                self.defaults_field = f;
+                self.adjust_time(f, |t| config::set_meridiem(t, None));
+            }
+            _ => {}
+        }
+    }
+
+    /// The pane the wheel scrolls when the pointer isn't over a specific one.
+    fn default_scroll_zone(&self) -> ScrollZone {
+        match self.view {
+            View::Run if self.show_run_log && !self.run_log.is_empty() => ScrollZone::RunLog,
+            View::Run => ScrollZone::RunPlan,
+            View::Passes => ScrollZone::Passes,
+            View::Leave if self.lv.field == LeaveField::Recent => ScrollZone::LeaveRecent,
+            View::Leave if self.lv.field == LeaveField::Periods => ScrollZone::LeavePeriods,
+            View::Leave => ScrollZone::LeaveForm,
+            View::Timetable => ScrollZone::Timetable,
+            View::Attendance if self.att_log.is_some() => ScrollZone::AttendanceLog,
+            View::Attendance => ScrollZone::Subjects,
+            View::Defaults => ScrollZone::Defaults,
+        }
+    }
+
+    fn handle_scroll(&mut self, x: u16, y: u16, delta: i64) {
+        let zone = self.hits.borrow().scroll_zone(x, y);
+        if self.palette.is_some() {
+            return self.palette_move(delta as isize, false);
+        }
+        if self.show_help
+            || self.screen == Screen::Login
+            || self.confirm_cancel.is_some()
+            || self.confirm_leave_cancel.is_some()
+            || self.editing.is_some()
+        {
+            return;
+        }
+        let up = delta < 0;
+        let arrow = key(if up { KeyCode::Up } else { KeyCode::Down });
+        if let Some(form) = self.od.as_mut() {
+            if !form.submitting {
+                let n = self.od_periods_cache.get(&form.date).map_or(0, Vec::len);
+                if n > 0 {
+                    form.focus = OdFocus::Periods;
+                    form.cursor = (form.cursor as i64 + delta).clamp(0, n as i64 - 1) as usize;
+                }
+            }
+            return;
+        }
+        match zone.unwrap_or_else(|| self.default_scroll_zone()) {
+            ScrollZone::RunPlan => {
+                let len = self.planned_passes().map_or(0, |p| p.len());
+                let max = len.saturating_sub(self.plan_capacity.get().max(1));
+                self.plan_scroll = (self.plan_scroll as i64 + delta).clamp(0, max as i64) as usize;
+            }
+            ScrollZone::RunLog => {
+                let max = self.run_log.len().saturating_sub(self.run_log_capacity.get().max(1));
+                self.run_log_scroll = (self.run_log_scroll as i64 - delta).clamp(0, max as i64) as usize;
+            }
+            ScrollZone::Passes => self.handle_passes_key(arrow),
+            ScrollZone::LeaveForm => self.lv_move_field(delta as isize),
+            ScrollZone::LeavePeriods => {
+                let n = self.lv_periods().len();
+                if n > 0 {
+                    self.lv.field = LeaveField::Periods;
+                    self.lv.cursor = (self.lv.cursor as i64 + delta).clamp(0, n as i64 - 1) as usize;
+                }
+            }
+            ScrollZone::LeaveRecent => {
+                if !self.leaves.is_empty() {
+                    let last = self.leaves.len() as i64 - 1;
+                    if self.lv.field == LeaveField::Recent {
+                        self.lv.recent_idx = (self.lv.recent_idx as i64 + delta).clamp(0, last) as usize;
+                    } else {
+                        self.lv.field = LeaveField::Recent;
+                    }
+                }
+            }
+            ScrollZone::Timetable => self.handle_timetable_key(arrow),
+            ScrollZone::Subjects => {
+                if self.att_log.is_none() {
+                    self.handle_attendance_key(arrow);
+                }
+            }
+            ScrollZone::AttendanceLog => {
+                if self.att_log.is_some() {
+                    self.handle_attendance_log_key(arrow);
+                }
+            }
+            ScrollZone::Defaults => self.handle_defaults_key(arrow),
+            ScrollZone::Palette | ScrollZone::OdPeriods => {}
+        }
     }
 }
 
@@ -3807,6 +4391,42 @@ pub(crate) mod tests {
         assert_eq!(saved.from_time, "7:30 AM");
         assert_eq!(saved.default_range_days, 6);
         assert_eq!(app.cron_status.config, saved, "cron view mirrors saved defaults");
+    }
+
+    #[test]
+    fn theme_cycles_live_and_persists() {
+        use crate::theme::Theme;
+        let (mut app, dir) = test_app();
+        signed_in(&mut app);
+        press(&mut app, KeyCode::Char('6'));
+        // Theme sits after Min attendance; walk there with ↓ like a user.
+        app.defaults_field = DefaultsField::MinAttendance;
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.defaults_field, DefaultsField::Theme);
+        assert_eq!(app.config.theme, Theme::Default);
+        let mut seen = vec![app.config.theme];
+        for _ in 0..Theme::ALL.len() - 1 {
+            press(&mut app, KeyCode::Right);
+            seen.push(app.config.theme);
+            assert_eq!(crate::config::load_from(&dir).0.theme, app.config.theme, "saved on every step");
+        }
+        assert_eq!(seen, Theme::ALL.to_vec(), "→ visits all six in order");
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.config.theme, Theme::Default, "wraps around");
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.config.theme, Theme::MinimalMono, "← goes back");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.config.theme, Theme::Default, "↵ advances");
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.config.theme, Theme::TokyoNight, "space advances");
+        assert!(app.editing.is_none());
+        let toast = app.toast.as_ref().unwrap();
+        assert_eq!(toast.text, "Saved theme · Tokyo Night");
+        let raw = std::fs::read_to_string(dir.join(crate::config::CONFIG_FILE)).unwrap();
+        assert!(raw.contains("\"theme\": \"tokyo_night\""), "{raw}");
+        // ↓ from Theme continues into the cron rows.
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.defaults_field, DefaultsField::Cron);
     }
 
     #[test]
@@ -5033,5 +5653,169 @@ pub(crate) mod tests {
         app.toggle_cron();
         assert!(!app.busy);
         assert_eq!(app.status.tone, Tone::Warn);
+    }
+
+    // ───────────────────────────── command palette ─────────────────────────────
+
+    fn ctrl_p(app: &mut App) {
+        press_mod(app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+    }
+
+    fn palette_titles(app: &App) -> Vec<String> {
+        app.palette_items().into_iter().map(|i| i.cmd.title).collect()
+    }
+
+    #[test]
+    fn ctrl_p_toggles_the_palette_and_esc_closes_it_cleanly() {
+        let (mut app, _) = test_app();
+        signed_in(&mut app);
+        ctrl_p(&mut app);
+        assert!(app.palette.is_some(), "ctrl+p opens");
+        let all = palette_titles(&app);
+        assert_eq!(all.len(), app.palette_catalog().len(), "empty query lists every command");
+        assert_eq!(all[0], "Go to Run");
+        ctrl_p(&mut app);
+        assert!(app.palette.is_none(), "ctrl+p again closes");
+
+        ctrl_p(&mut app);
+        type_str(&mut app, "qu");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.palette.is_none() && !app.should_quit, "esc closes without running Quit");
+        assert_eq!(app.view, View::Run);
+
+        // Typing in the palette never reaches the view underneath (`2` would switch views).
+        ctrl_p(&mut app);
+        type_str(&mut app, "2q");
+        assert_eq!(app.view, View::Run);
+        assert!(!app.should_quit);
+        assert_eq!(app.palette.as_ref().unwrap().input.value(), "2q");
+
+        // Help closes when the palette opens; the login screen has no palette.
+        press(&mut app, KeyCode::Esc);
+        app.show_help = true;
+        ctrl_p(&mut app);
+        assert!(app.palette.is_some() && !app.show_help);
+        press(&mut app, KeyCode::Esc);
+        app.screen = Screen::Login;
+        ctrl_p(&mut app);
+        assert!(app.palette.is_none());
+    }
+
+    #[test]
+    fn palette_typing_tokyo_applies_and_persists_the_theme() {
+        use crate::theme::Theme;
+        let (mut app, dir) = test_app();
+        signed_in(&mut app);
+        ctrl_p(&mut app);
+        let theme_row = app.palette_items().into_iter().find(|i| i.cmd.title == "Theme: Default").unwrap();
+        assert!(theme_row.cmd.active, "the active theme is marked");
+        type_str(&mut app, "tokyo");
+        let items = app.palette_items();
+        assert_eq!(items[0].cmd.title, "Theme: Tokyo Night");
+        assert_eq!(items[0].indices, vec![7, 8, 9, 10, 11], "highlights T-o-k-y-o");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.palette.is_none(), "↵ runs and closes");
+        assert_eq!(app.config.theme, Theme::TokyoNight);
+        assert_eq!(crate::config::load_from(&dir).0.theme, Theme::TokyoNight, "saved to config.json");
+        assert_eq!(app.toast.as_ref().unwrap().text, "Saved theme · Tokyo Night");
+        ctrl_p(&mut app);
+        let active: Vec<_> = app.palette_items().into_iter().filter(|i| i.cmd.active && i.cmd.category == palette::Category::Theme).collect();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].cmd.title, "Theme: Tokyo Night");
+    }
+
+    #[test]
+    fn palette_subject_opens_its_attendance_log() {
+        let (mut app, _) = test_app();
+        signed_in(&mut app);
+        ctrl_p(&mut app);
+        assert!(!palette_titles(&app).iter().any(|t| t.starts_with("Attendance:")), "no subjects before attendance loads");
+        press(&mut app, KeyCode::Esc);
+        app.handle_worker_event(WorkerEvent::AttendanceLoaded(Ok(attendance())));
+        ctrl_p(&mut app);
+        let titles = palette_titles(&app);
+        assert!(titles.contains(&"Attendance: Operating Systems (70.0% · attend +6)".to_string()), "{titles:?}");
+        assert!(titles.contains(&"Attendance: Professional Ethics (0.0% · no classes)".to_string()), "{titles:?}");
+        type_str(&mut app, "operating");
+        assert_eq!(app.palette_items()[0].cmd.category, palette::Category::Subject);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.view, View::Attendance);
+        assert_eq!(app.att_idx, 1);
+        assert_eq!(app.att_log.as_ref().map(|l| l.subject.id.as_str()), Some("sub-os"), "log open for that subject");
+    }
+
+    #[test]
+    fn palette_navigation_paste_and_actions() {
+        let (mut app, _) = test_app();
+        signed_in(&mut app);
+        ctrl_p(&mut app);
+        let n = app.palette_items().len();
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.palette.as_ref().unwrap().selected, n - 1, "↑ wraps to the last command");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.palette.as_ref().unwrap().selected, 0, "tab wraps back to the first");
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.palette.as_ref().unwrap().selected, 1);
+        // Typing resets the highlight to the best match.
+        app.handle_paste("timetable week\n");
+        assert_eq!(app.palette.as_ref().unwrap().input.value(), "timetable week");
+        assert_eq!(app.palette.as_ref().unwrap().selected, 0);
+        assert!(palette_titles(&app)[0].starts_with("Toggle Timetable Day / Week"), "{:?}", palette_titles(&app));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((app.view, app.tt_mode), (View::Timetable, TtMode::Week));
+
+        // No matches: ↵ just closes.
+        ctrl_p(&mut app);
+        type_str(&mut app, "zzzz");
+        assert!(app.palette_items().is_empty());
+        press(&mut app, KeyCode::Enter);
+        assert!(app.palette.is_none());
+        assert_eq!(app.view, View::Timetable);
+
+        // Go to / Apply Medical Leave / Reset dates / Cron title / Quit.
+        let run = |app: &mut App, q: &str| {
+            ctrl_p(app);
+            type_str(app, q);
+            press(app, KeyCode::Enter);
+        };
+        run(&mut app, "go def");
+        assert_eq!(app.view, View::Defaults);
+        run(&mut app, "medical");
+        assert_eq!(app.view, View::Leave);
+        assert_eq!(app.lv_leave().label(), "Medical Leave");
+        assert_eq!(app.lv.field, LeaveField::Reason, "ready to type the reason");
+        press(&mut app, KeyCode::Esc);
+        app.start_date = "2026-12-01".into();
+        app.dates_touched = true;
+        run(&mut app, "reset dates");
+        assert_eq!((app.view, app.start_date.as_str()), (View::Run, "2026-12-17"));
+        ctrl_p(&mut app);
+        assert!(palette_titles(&app).contains(&"Toggle weekly cron (currently OFF)".to_string()));
+        press(&mut app, KeyCode::Esc);
+        run(&mut app, "help");
+        assert!(app.show_help);
+        press(&mut app, KeyCode::Esc);
+        run(&mut app, "quit");
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn palette_waits_for_open_dialogs() {
+        let (mut app, _) = test_app();
+        signed_in(&mut app);
+        app.confirm_cancel = Some(record("p1", "2026-12-19T01:00:00Z", "SUB", "SUB"));
+        ctrl_p(&mut app);
+        assert!(app.palette.is_none(), "the confirmation still needs an answer");
+        // An inline edit is dropped for the palette.
+        app.confirm_cancel = None;
+        press(&mut app, KeyCode::Char('e'));
+        assert!(app.editing.is_some());
+        ctrl_p(&mut app);
+        assert!(app.palette.is_some() && app.editing.is_none());
+        // ctrl+v pastes into the query (clipboard unavailable in tests → a toast, never a panic).
+        press_mod(&mut app, KeyCode::Char('y'), KeyModifiers::CONTROL);
+        assert!(app.palette.is_some());
     }
 }

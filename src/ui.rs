@@ -9,9 +9,12 @@ use crate::app::{
     App, DefaultsField, EditTarget, Fetch, LeaveField, LogKind, LoginField, OdFocus, PlanAction, RunField, Screen,
     Tone, TtMode, View, count_plan, date_words, pass_date_label,
 };
+use crate::hitmap::{ScrollZone, Target};
 use crate::leave::{LeaveRecord, LeaveScope, LeaveStatus};
+use crate::palette::Category;
 use crate::config::MAX_RANGE_DAYS;
 use crate::cron;
+use crate::theme::{Palette, Theme};
 use chrono::{Datelike, NaiveDate, Timelike, Weekday};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect, Size};
@@ -19,7 +22,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::border;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Cell, Clear, LineGauge, Padding, Paragraph, Row, Table, TableState, Wrap,
+    Block, BorderType, Borders, Cell, Clear, LineGauge, Padding, Paragraph, Row, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Table, TableState, Wrap,
 };
 use ratatui_toaster::{ToastBuilder, ToastConstraint, ToastEngineBuilder, ToastPosition, ToastType};
 use tui_checkbox::Checkbox;
@@ -31,24 +35,28 @@ use tui_slider::Slider;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-const ACCENT: Color = Color::Cyan;
-const MUTED: Color = Color::DarkGray;
-const SOFT: Color = Color::Gray;
-const OK: Color = Color::Green;
-const WARN: Color = Color::Yellow;
-const ERR: Color = Color::Red;
+thread_local! {
+    /// The palette of the frame being drawn: set from `app.config.theme.palette()` at the top of
+    /// [`draw`], so every helper below can colour itself without threading `&App` through.
+    static PALETTE: std::cell::Cell<Palette> = std::cell::Cell::new(Theme::Default.palette());
+}
+
+/// The active theme's palette.
+fn pal() -> Palette {
+    PALETTE.with(std::cell::Cell::get)
+}
 
 pub const MIN_WIDTH: u16 = 60;
 pub const MIN_HEIGHT: u16 = 16;
 
 fn muted() -> Style {
-    Style::default().fg(MUTED)
+    Style::default().fg(pal().muted)
 }
 fn soft() -> Style {
-    Style::default().fg(SOFT)
+    Style::default().fg(pal().soft)
 }
 fn accent() -> Style {
-    Style::default().fg(ACCENT)
+    Style::default().fg(pal().accent)
 }
 fn strong() -> Style {
     Style::default().add_modifier(Modifier::BOLD)
@@ -56,10 +64,10 @@ fn strong() -> Style {
 
 fn tone_color(t: Tone) -> Color {
     match t {
-        Tone::Info => SOFT,
-        Tone::Success => OK,
-        Tone::Warn => WARN,
-        Tone::Error => ERR,
+        Tone::Info => pal().soft,
+        Tone::Success => pal().ok,
+        Tone::Warn => pal().warn,
+        Tone::Error => pal().err,
     }
 }
 
@@ -82,11 +90,11 @@ pub fn truncate(s: &str, max: usize) -> String {
 }
 
 fn pill(text: &str, bg: Color) -> Span<'static> {
-    Span::styled(format!(" {text} "), Style::default().fg(Color::Black).bg(bg).add_modifier(Modifier::BOLD))
+    Span::styled(format!(" {text} "), Style::default().fg(pal().text_on_accent).bg(bg).add_modifier(Modifier::BOLD))
 }
 
 fn section(title: &str) -> Span<'static> {
-    Span::styled(title.to_uppercase(), Style::default().fg(SOFT).add_modifier(Modifier::BOLD))
+    Span::styled(title.to_uppercase(), Style::default().fg(pal().soft).add_modifier(Modifier::BOLD))
 }
 
 /// A section heading with an optional right-aligned note.
@@ -99,6 +107,29 @@ fn rows(area: Rect, heights: &[u16]) -> Vec<Rect> {
     Layout::vertical(heights.iter().map(|&h| Constraint::Length(h)).chain([Constraint::Min(0)]))
         .split(area)
         .to_vec()
+}
+
+/// Records a clickable / scrollable region for the mouse (see [`crate::hitmap`]).
+fn hit(app: &App, area: Rect, target: Target) {
+    app.hits.borrow_mut().push(area, target);
+}
+
+/// A modal's hit regions: everything else becomes its backdrop (a click there dismisses it),
+/// and its own area swallows clicks that miss its controls.
+fn modal_hits(app: &App, screen: Rect, modal: Rect) {
+    hit(app, screen, Target::Backdrop);
+    hit(app, modal, Target::ModalBody);
+}
+
+/// `width` cells of `area` starting `offset` cells in (clipped to `area`).
+fn slice(area: Rect, offset: u16, width: u16) -> Rect {
+    let x = area.x.saturating_add(offset).min(area.right());
+    Rect { x, width: width.min(area.right() - x), ..area }
+}
+
+/// A single row `y` of `area`.
+fn row_at(area: Rect, y: u16) -> Rect {
+    Rect { y, height: 1, ..area }.intersection(area)
 }
 
 fn centered(width: u16, height: u16, area: Rect) -> Rect {
@@ -143,7 +174,7 @@ fn draw_input(frame: &mut Frame, input: &Input, area: Rect, masked: bool, focuse
     } else {
         (input.value().to_string(), input.visual_cursor(), input.visual_scroll(room))
     };
-    let style = if focused { Style::default().bg(Color::Indexed(236)) } else { Style::default() };
+    let style = if focused { Style::default().bg(pal().chip_bg) } else { Style::default() };
     frame.render_widget(Paragraph::new(text).style(style).scroll((0, scroll as u16)), area);
     if focused {
         frame.set_cursor_position(Position::new(area.x + (cursor - scroll) as u16, area.y));
@@ -153,7 +184,7 @@ fn draw_input(frame: &mut Frame, input: &Input, area: Rect, masked: bool, focuse
 /// `[✓] On` / `[ ] Off` styled checkbox.
 fn checkbox(label: Line<'static>, checked: bool, focused: bool) -> Checkbox<'static> {
     let mark = match (checked, focused) {
-        (true, _) => Style::default().fg(OK).add_modifier(Modifier::BOLD),
+        (true, _) => Style::default().fg(pal().ok).add_modifier(Modifier::BOLD),
         (false, true) => accent(),
         (false, false) => muted(),
     };
@@ -171,14 +202,14 @@ fn track(value: f64, max: f64) -> Slider<'static> {
         .filled_symbol("━")
         .empty_symbol("─")
         .handle_symbol("●")
-        .filled_color(ACCENT)
-        .empty_color(Color::Indexed(238))
-        .handle_color(ACCENT)
+        .filled_color(pal().accent)
+        .empty_color(pal().divider)
+        .handle_color(pal().accent)
 }
 
 /// A centred `tui-popup` modal: rounded border, `title`, the body padded one cell left/right
-/// and at least `min_width` wide.
-fn draw_modal(frame: &mut Frame, area: Rect, title: Line<'static>, border: Style, lines: Vec<Line<'static>>, min_width: usize) {
+/// and at least `min_width` wide. Returns where it landed.
+fn draw_modal(frame: &mut Frame, area: Rect, title: Line<'static>, border: Style, lines: Vec<Line<'static>>, min_width: usize) -> Rect {
     let width = lines.iter().map(Line::width).max().unwrap_or(0).max(title.width()).max(min_width) + 2;
     let width = width.min(area.width.saturating_sub(2) as usize);
     let height = lines.len().min(area.height.saturating_sub(2) as usize);
@@ -187,7 +218,9 @@ fn draw_modal(frame: &mut Frame, area: Rect, title: Line<'static>, border: Style
         .title(title)
         .border_set(border::ROUNDED)
         .border_style(border);
-    frame.render_widget(popup, area);
+    let mut state = PopupState::default();
+    frame.render_stateful_widget(popup, area, &mut state);
+    state.area().unwrap_or_default()
 }
 
 /// A scroll view whose content is `height` rows tall; the scrollbar (and its column) only
@@ -200,9 +233,11 @@ fn scroll_view(area: Rect, height: usize) -> (ScrollView, u16) {
     (view, width)
 }
 
-/// Long logs: newest line pinned to the bottom, scrollbar when there is more above.
-fn draw_log_tail(frame: &mut Frame, area: Rect, entries: Vec<(Span<'static>, String, Style)>) {
-    let (mut view, width) = scroll_view(area, entries.len());
+/// Long logs: newest line pinned to the bottom (or `from_bottom` lines above it), scrollbar
+/// when there is more above.
+fn draw_log_tail(frame: &mut Frame, area: Rect, entries: Vec<(Span<'static>, String, Style)>, from_bottom: usize) {
+    let total = entries.len();
+    let (mut view, width) = scroll_view(area, total);
     let lines: Vec<Line> = entries
         .into_iter()
         .map(|(icon, text, style)| {
@@ -212,8 +247,8 @@ fn draw_log_tail(frame: &mut Frame, area: Rect, entries: Vec<(Span<'static>, Str
         .collect();
     let content = view.area();
     view.render_widget(Paragraph::new(lines), content);
-    let mut state = ScrollViewState::default();
-    state.scroll_to_bottom();
+    let top = total.saturating_sub(area.height as usize).saturating_sub(from_bottom);
+    let mut state = ScrollViewState::with_offset(Position::new(0, top as u16));
     frame.render_stateful_widget(view, area, &mut state);
 }
 
@@ -244,11 +279,27 @@ fn draw_toast(frame: &mut Frame, app: &App, area: Rect) {
             }),
     );
     frame.render_widget(&engine, area);
+    // The toaster colours its side bars with fixed named colours; named themes recolour them.
+    if app.config.theme != Theme::Default {
+        let color = match t.tone {
+            Tone::Info => pal().accent,
+            other => tone_color(other),
+        };
+        let r = engine.toast_area().intersection(frame.area());
+        let buf = frame.buffer_mut();
+        for y in r.top()..r.bottom() {
+            for x in [r.left(), r.right().saturating_sub(1)] {
+                buf[(x, y)].set_fg(color);
+            }
+        }
+    }
 }
 
 // ───────────────────────────── entry ─────────────────────────────
 
 pub fn draw(frame: &mut Frame, app: &App) {
+    PALETTE.with(|p| p.set(app.config.theme.palette()));
+    app.hits.borrow_mut().clear();
     let area = frame.area();
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         draw_too_small(frame, area);
@@ -260,6 +311,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
     if app.show_help {
         draw_help(frame, app, area);
+    }
+    if app.palette.is_some() {
+        draw_palette(frame, app, area);
     }
 }
 
@@ -292,10 +346,10 @@ fn draw_main(frame: &mut Frame, app: &App, area: Rect) {
         View::Defaults => draw_defaults(frame, app, inner),
     }
     if let Some(rec) = &app.confirm_cancel {
-        draw_cancel_confirm(frame, rec, body);
+        draw_cancel_confirm(frame, app, rec, body);
     }
     if let Some(rec) = &app.confirm_leave_cancel {
-        draw_leave_cancel_confirm(frame, rec, body);
+        draw_leave_cancel_confirm(frame, app, rec, body);
     }
     if app.od.is_some() {
         draw_od_modal(frame, app, body);
@@ -316,7 +370,7 @@ fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect) {
         ..line_area
     };
 
-    let (cron_txt, cron_bg) = if app.cron_status.enabled { ("CRON ON", OK) } else { ("CRON OFF", MUTED) };
+    let (cron_txt, cron_bg) = if app.cron_status.enabled { ("CRON ON", pal().ok) } else { ("CRON OFF", pal().muted) };
     let cron_pill = pill(cron_txt, cron_bg);
     let cron_w = cron_pill.width() as u16;
 
@@ -344,8 +398,24 @@ fn draw_top_bar(frame: &mut Frame, app: &App, area: Rect) {
     }
     right.push(cron_pill);
 
-    frame.render_widget(Paragraph::new(left_line), line_area);
+    frame.render_widget(Paragraph::new(left_line.clone()), line_area);
     frame.render_widget(Paragraph::new(Line::from(right)).alignment(Alignment::Right), line_area);
+
+    // Each tab label (number + title) and the cron pill are clickable.
+    let mut x = 0u16;
+    let mut spans = left_line.spans.iter();
+    if left_line.spans.first().is_some_and(|s| s.content == "camu") {
+        x += spans.by_ref().take(2).map(|s| s.width() as u16).sum::<u16>();
+    }
+    for (i, v) in View::ALL.iter().enumerate() {
+        if i > 0 {
+            x += spans.next().map_or(0, |s| s.width() as u16);
+        }
+        let w: u16 = spans.by_ref().take(2).map(|s| s.width() as u16).sum();
+        hit(app, slice(line_area, x, w), Target::Tab(*v));
+        x += w;
+    }
+    hit(app, slice(line_area, line_area.width.saturating_sub(cron_w), cron_w), Target::CronPill);
 }
 
 /// `camu   1 Run  2 Passes  3 Leave  4 Timetable  5 Attendance  6 Defaults`.
@@ -380,7 +450,20 @@ fn key_hint(key: &str, label: &str) -> Vec<Span<'static>> {
     ]
 }
 
+/// The footer's key hints; `ctrl+p commands` joins the main views' lists (it is the first hint
+/// dropped when the line runs short).
 fn footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
+    if app.palette.is_some() {
+        return vec![("↵", "run"), ("↑↓ tab", "select"), ("ctrl+v", "paste"), ("esc", "close")];
+    }
+    let mut hints = view_footer_hints(app);
+    if let Some(i) = hints.iter().position(|(k, _)| *k == "?") {
+        hints.insert(i, ("ctrl+p", "commands"));
+    }
+    hints
+}
+
+fn view_footer_hints(app: &App) -> Vec<(&'static str, &'static str)> {
     if app.confirm_cancel.is_some() {
         return vec![("y", "cancel pass"), ("any key", "keep")];
     }
@@ -501,7 +584,7 @@ fn summary_lines(app: &App, compact: bool) -> Vec<Line<'static>> {
     let dot = || Span::styled("  ·  ", muted());
     let check = |on: bool| {
         if on {
-            Span::styled("✓", Style::default().fg(OK))
+            Span::styled("✓", Style::default().fg(pal().ok))
         } else {
             Span::styled("✗", muted())
         }
@@ -540,6 +623,7 @@ fn summary_lines(app: &App, compact: bool) -> Vec<Line<'static>> {
 }
 
 fn draw_date_row(frame: &mut Frame, app: &App, area: Rect, label: &str, field: RunField, target: EditTarget) {
+    hit(app, area, Target::RunField(field));
     let focused = app.run_field == field;
     let value = if field == RunField::Start { &app.start_date } else { &app.end_date };
     let label_style = if focused { accent().add_modifier(Modifier::BOLD) } else { muted() };
@@ -551,6 +635,7 @@ fn draw_date_row(frame: &mut Frame, app: &App, area: Rect, label: &str, field: R
         spans.push(Span::raw(" "));
         let rest = spans_then(frame, area, spans, 0);
         let field_area = Rect { width: rest.width.min(16), ..rest };
+        hit(app, field_area, Target::EditInput);
         draw_input(frame, &e.input, field_area, false, true);
         let hint = Rect {
             x: field_area.right(),
@@ -561,6 +646,7 @@ fn draw_date_row(frame: &mut Frame, app: &App, area: Rect, label: &str, field: R
         return;
     }
     let arrows = if focused { accent() } else { muted() };
+    let left_x = Line::from(spans.clone()).width() as u16;
     spans.push(Span::styled("‹ ", arrows));
     if let Ok(d) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
         let long_fmt = d.format("%a, %-d %B %Y").to_string();
@@ -590,9 +676,18 @@ fn draw_date_row(frame: &mut Frame, app: &App, area: Rect, label: &str, field: R
             if focused { strong() } else { Style::default() },
         ));
         spans.push(Span::styled(" ›", arrows));
-        spans.push(Span::styled("  invalid", Style::default().fg(ERR)));
+        spans.push(Span::styled("  invalid", Style::default().fg(pal().err)));
     }
+    // `‹` and `›` step the date; the `›` sits right after the date text.
+    let right_x = left_x + 2 + spans.get(date_text_index(&spans)).map_or(0, |s| s.width() as u16);
+    hit(app, slice(area, left_x, 2), Target::RunStep(field, -1));
+    hit(app, slice(area, right_x, 2), Target::RunStep(field, 1));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// Index of the date text in a date row's spans (right after `‹ `).
+fn date_text_index(spans: &[Span<'static>]) -> usize {
+    spans.iter().position(|s| s.content == "‹ ").map_or(0, |i| i + 1)
 }
 
 fn run_button(app: &App) -> Line<'static> {
@@ -602,7 +697,7 @@ fn run_button(app: &App) -> Line<'static> {
             Span::raw("  "),
             Span::styled(
                 format!(" {} Running {}/{} ", spinner(app), app.progress_done, app.progress_total),
-                Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+                Style::default().fg(pal().warn).add_modifier(Modifier::BOLD),
             ),
         ]);
     }
@@ -622,9 +717,9 @@ fn run_button(app: &App) -> Line<'static> {
         None => "check dates".to_string(),
     };
     let btn_style = if focused {
-        Style::default().fg(Color::Black).bg(OK).add_modifier(Modifier::BOLD)
+        Style::default().fg(pal().text_on_accent).bg(pal().ok).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(OK).add_modifier(Modifier::BOLD)
+        Style::default().fg(pal().ok).add_modifier(Modifier::BOLD)
     };
     Line::from(vec![
         Span::styled(if focused { "▸ " } else { "  " }, accent()),
@@ -664,6 +759,7 @@ fn draw_run_controls(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
         "Defaults",
         Line::from(vec![Span::styled("6", soft().add_modifier(Modifier::BOLD)), Span::styled(" edit", muted())]),
     );
+    hit(app, slice(r[0], r[0].width.saturating_sub(6), 6), Target::RunEditDefaults);
     let card = Paragraph::new(card_lines).block(
         Block::bordered()
             .border_type(BorderType::Rounded)
@@ -675,14 +771,16 @@ fn draw_run_controls(frame: &mut Frame, app: &App, area: Rect, compact: bool) {
     draw_date_row(frame, app, r[3], "Start", RunField::Start, EditTarget::StartDate);
     draw_date_row(frame, app, r[4], "End", RunField::End, EditTarget::EndDate);
     frame.render_widget(Paragraph::new(run_button(app)), r[6]);
+    hit(app, r[6], Target::RunField(RunField::Run));
+    hit(app, slice(r[6], 2, 7), Target::RunButton);
 }
 
 fn badge(action: PlanAction) -> Span<'static> {
     match action {
-        PlanAction::Create => Span::styled("READY", Style::default().fg(OK).add_modifier(Modifier::BOLD)),
-        PlanAction::Approve => Span::styled("APPROVE", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        PlanAction::Create => Span::styled("READY", Style::default().fg(pal().ok).add_modifier(Modifier::BOLD)),
+        PlanAction::Approve => Span::styled("APPROVE", Style::default().fg(pal().accent).add_modifier(Modifier::BOLD)),
         PlanAction::Done => Span::styled("DONE", muted()),
-        PlanAction::Duplicate => Span::styled("AGAIN", Style::default().fg(WARN)),
+        PlanAction::Duplicate => Span::styled("AGAIN", Style::default().fg(pal().warn)),
     }
 }
 
@@ -695,7 +793,7 @@ fn draw_plan(frame: &mut Frame, app: &App, area: Rect) {
         Err(e) => {
             heading(frame, area, "Plan", Line::default());
             let r = rows(area, &[2]);
-            frame.render_widget(Paragraph::new(Span::styled(e, Style::default().fg(ERR))), r[1]);
+            frame.render_widget(Paragraph::new(Span::styled(e, Style::default().fg(pal().err))), r[1]);
             return;
         }
     };
@@ -710,9 +808,9 @@ fn draw_plan(frame: &mut Frame, app: &App, area: Rect) {
             summary.push(Span::styled(format!("{n} {label}"), Style::default().fg(color)));
         }
     };
-    push(c.create, "ready", OK);
-    push(c.approve, "approve", ACCENT);
-    push(c.done, "done", MUTED);
+    push(c.create, "ready", pal().ok);
+    push(c.approve, "approve", pal().accent);
+    push(c.done, "done", pal().muted);
     heading(frame, area, "Plan", Line::from(summary));
 
     let list_area = Rect {
@@ -727,12 +825,16 @@ fn draw_plan(frame: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
+    hit(app, area, Target::Scroll(ScrollZone::RunPlan));
     let capacity = list_area.height as usize;
     let overflow = plan.len() > capacity;
     let shown = if overflow { capacity.saturating_sub(1) } else { plan.len() };
+    app.plan_capacity.set(shown.max(1));
+    let scroll = app.plan_scroll.min(plan.len().saturating_sub(shown));
 
     let rows_vec: Vec<Row> = plan
         .iter()
+        .skip(scroll)
         .take(shown)
         .map(|p| {
             let date = if p.date == p.end_date {
@@ -763,10 +865,13 @@ fn draw_plan(frame: &mut Frame, app: &App, area: Rect) {
             height: 1,
             ..list_area
         };
-        frame.render_widget(
-            Paragraph::new(Span::styled(format!("+ {} more", plan.len() - shown), muted())),
-            more,
-        );
+        let below = plan.len() - scroll - shown;
+        let text = match (scroll, below) {
+            (0, n) => format!("+ {n} more"),
+            (up, 0) => format!("{up} above"),
+            (up, n) => format!("+ {n} more  ·  {up} above"),
+        };
+        frame.render_widget(Paragraph::new(Span::styled(text, muted())), more);
     }
 }
 
@@ -790,7 +895,7 @@ fn draw_progress(frame: &mut Frame, app: &App, area: Rect) {
         LineGauge::default()
             .ratio(ratio)
             .label("")
-            .filled_style(Style::default().fg(if app.busy { ACCENT } else { OK }))
+            .filled_style(Style::default().fg(if app.busy { pal().accent } else { pal().ok }))
             .unfilled_style(muted()),
         r[2],
     );
@@ -799,31 +904,36 @@ fn draw_progress(frame: &mut Frame, app: &App, area: Rect) {
         .iter()
         .map(|e| {
             let (icon, color) = match e.kind {
-                LogKind::Info => ("·", SOFT),
-                LogKind::Success => ("✓", OK),
-                LogKind::Skipped => ("↷", MUTED),
-                LogKind::Error => ("✗", ERR),
+                LogKind::Info => ("·", pal().soft),
+                LogKind::Success => ("✓", pal().ok),
+                LogKind::Skipped => ("↷", pal().muted),
+                LogKind::Error => ("✗", pal().err),
             };
-            let style = if e.kind == LogKind::Error { Style::default().fg(ERR) } else { Style::default() };
+            let style = if e.kind == LogKind::Error { Style::default().fg(pal().err) } else { Style::default() };
             (Span::styled(format!("{icon} "), Style::default().fg(color)), e.text.clone(), style)
         })
         .collect();
-    draw_log_tail(frame, r[4], entries);
+    app.run_log_capacity.set((r[4].height as usize).max(1));
+    hit(app, area, Target::Scroll(ScrollZone::RunLog));
+    if !app.busy {
+        hit(app, slice(area, area.width.saturating_sub(14), 14), Target::RunBackToPlan);
+    }
+    draw_log_tail(frame, r[4], entries, app.run_log_scroll);
 }
 
 // ───────────────────────────── passes view ─────────────────────────────
 
 fn status_badge(rec: &crate::api::GatepassRecord) -> Span<'static> {
     if rec.needs_parent_approval() {
-        return Span::styled("● Pending", Style::default().fg(WARN).add_modifier(Modifier::BOLD));
+        return Span::styled("● Pending", Style::default().fg(pal().warn).add_modifier(Modifier::BOLD));
     }
     let (txt, style) = match rec.status.as_str() {
-        "APPRVD" => ("● Approved", Style::default().fg(OK)),
+        "APPRVD" => ("● Approved", Style::default().fg(pal().ok)),
         "CMPT" => ("● Completed", soft()),
-        "SUB" => ("● Submitted", Style::default().fg(WARN)),
+        "SUB" => ("● Submitted", Style::default().fg(pal().warn)),
         "CNCL" => ("○ Cancelled", muted()),
         "EXP" => ("○ Expired", muted()),
-        "REJ" => ("● Rejected", Style::default().fg(ERR)),
+        "REJ" => ("● Rejected", Style::default().fg(pal().err)),
         "" => ("○ Unknown", muted()),
         _ => ("● Other", soft()),
     };
@@ -854,7 +964,7 @@ fn draw_passes(frame: &mut Frame, app: &App, area: Rect) {
     let pending = app.pending_count();
     let mut right = Vec::new();
     if pending > 0 {
-        right.push(Span::styled(format!("{pending} pending"), Style::default().fg(WARN).add_modifier(Modifier::BOLD)));
+        right.push(Span::styled(format!("{pending} pending"), Style::default().fg(pal().warn).add_modifier(Modifier::BOLD)));
         right.push(Span::styled("  ·  ", muted()));
     }
     right.push(Span::styled(format!("{} total", app.passes.len()), soft()));
@@ -919,11 +1029,13 @@ fn draw_passes(frame: &mut Frame, app: &App, area: Rect) {
     let table = Table::new(body_rows, widths)
         .header(header)
         .column_spacing(2)
-        .row_highlight_style(Style::default().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD))
+        .row_highlight_style(Style::default().bg(pal().highlight_bg).add_modifier(Modifier::BOLD))
         .highlight_symbol(Span::styled("▸ ", accent()));
     let mut state = TableState::default();
     state.select(Some(app.pass_idx.min(app.passes.len() - 1)));
     frame.render_stateful_widget(table, table_area, &mut state);
+    hit(app, body, Target::Scroll(ScrollZone::Passes));
+    table_row_hits(app, table_area, state.offset(), app.passes.len(), Target::PassRow);
 
     if detail_h > 0
         && let Some(rec) = app.passes.get(app.pass_idx)
@@ -944,32 +1056,51 @@ fn draw_passes(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
+/// Click regions for a `Table` with a one-line header drawn at `area` and scrolled to `offset`.
+fn table_row_hits(app: &App, area: Rect, offset: usize, len: usize, target: fn(usize) -> Target) {
+    let visible = area.height.saturating_sub(1) as usize;
+    for (k, i) in (offset..len).take(visible).enumerate() {
+        hit(app, row_at(area, area.y + 1 + k as u16), target(i));
+    }
+}
+
+/// The `y …` / `any key …` buttons on the last line of a cancel confirmation.
+fn confirm_hits(app: &App, screen: Rect, modal: Rect, yes_label: &str) {
+    modal_hits(app, screen, modal);
+    let line = row_at(modal, modal.y + 1 + 3);
+    let content = Rect { x: modal.x + 2, width: modal.width.saturating_sub(4), ..line };
+    let yes_w = 1 + 1 + yes_label.chars().count() as u16;
+    hit(app, slice(content, 0, yes_w), Target::ConfirmYes);
+    hit(app, slice(content, yes_w + 5, 15), Target::ConfirmNo);
+}
+
 /// `Cancel the pass for Sat 19 Dec?` — the confirmation modal over the Passes view.
-fn draw_cancel_confirm(frame: &mut Frame, rec: &crate::api::GatepassRecord, area: Rect) {
+fn draw_cancel_confirm(frame: &mut Frame, app: &App, rec: &crate::api::GatepassRecord, area: Rect) {
     let detail = format!("{}  ·  {}", time_span(rec), truncate(&rec.rson, 28));
     let lines = vec![
         Line::from(Span::styled(format!("Cancel the pass for {}?", pass_date_label(rec)), strong())),
         Line::from(Span::styled(detail, muted())),
         Line::default(),
         Line::from(vec![
-            Span::styled("y", Style::default().fg(ERR).add_modifier(Modifier::BOLD)),
+            Span::styled("y", Style::default().fg(pal().err).add_modifier(Modifier::BOLD)),
             Span::styled(" cancel pass     ", muted()),
             Span::styled("any key", soft().add_modifier(Modifier::BOLD)),
             Span::styled(" keep it", muted()),
         ]),
     ];
-    draw_modal(frame, area, Line::from(Span::styled(" cancel pass ", soft())), Style::default().fg(WARN), lines, 0);
+    let modal = draw_modal(frame, area, Line::from(Span::styled(" cancel pass ", soft())), Style::default().fg(pal().warn), lines, 0);
+    confirm_hits(app, frame.area(), modal, "cancel pass");
 }
 
 // ───────────────────────────── defaults view ─────────────────────────────
 
 /// The selected From/To time: `◂  1:00 AM ▸`, followed by a time-of-day track.
 fn draw_time_stepper(frame: &mut Frame, area: Rect, t: chrono::NaiveTime) {
-    let chip = Style::default().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD);
+    let chip = Style::default().bg(pal().chip_bg).add_modifier(Modifier::BOLD);
     let spans = vec![
         Span::styled("◂ ", accent()),
         Span::styled(format!(" {:>5} ", t.format("%-I:%M")), chip),
-        Span::styled(format!("{} ", t.format("%p")), chip.fg(ACCENT)),
+        Span::styled(format!("{} ", t.format("%p")), chip.fg(pal().accent_alt)),
         Span::styled(" ▸", accent()),
     ];
     let rest = spans_then(frame, area, spans, 3);
@@ -985,9 +1116,9 @@ fn defaults_value(app: &App, f: DefaultsField, selected: bool) -> Vec<Span<'stat
     let cycler = |text: String| -> Vec<Span<'static>> {
         if selected {
             vec![
-                Span::styled("‹ ", accent()),
+                Span::styled("‹ ", Style::default().fg(pal().accent_alt)),
                 Span::styled(text, strong()),
-                Span::styled(" ›", accent()),
+                Span::styled(" ›", Style::default().fg(pal().accent_alt)),
             ]
         } else {
             vec![Span::raw(text)]
@@ -1009,7 +1140,7 @@ fn defaults_value(app: &App, f: DefaultsField, selected: bool) -> Vec<Span<'stat
         DefaultsField::FromTime | DefaultsField::ToTime => {
             let raw = if f == DefaultsField::FromTime { &cfg.from_time } else { &cfg.to_time };
             let Ok(t) = parse_flexible_time(raw) else {
-                return vec![Span::styled(format!("{raw}  invalid"), Style::default().fg(ERR))];
+                return vec![Span::styled(format!("{raw}  invalid"), Style::default().fg(pal().err))];
             };
             let mut v = vec![Span::raw(t.format("%-I:%M %p").to_string())];
             if f == DefaultsField::ToTime
@@ -1019,7 +1150,7 @@ fn defaults_value(app: &App, f: DefaultsField, selected: bool) -> Vec<Span<'stat
                 if mins > 0 {
                     v.push(Span::styled(format!("  ·  {} window", fmt_minutes(mins)), muted()));
                 } else if cfg.apply_mode == crate::config::ApplyMode::PerDay {
-                    v.push(Span::styled("  ·  before From time", Style::default().fg(WARN)));
+                    v.push(Span::styled("  ·  before From time", Style::default().fg(pal().warn)));
                 }
             }
             v
@@ -1027,6 +1158,12 @@ fn defaults_value(app: &App, f: DefaultsField, selected: bool) -> Vec<Span<'stat
         DefaultsField::Reason => vec![Span::raw(format!("“{}”", truncate(&cfg.reason, 28)))],
         DefaultsField::DayFilter => cycler(cfg.day_filter.label().to_string()),
         DefaultsField::Mode => cycler(cfg.apply_mode.label().to_string()),
+        DefaultsField::Theme => {
+            let mut v = cycler(cfg.theme.label().to_string());
+            v.push(Span::raw("  "));
+            v.extend(theme_swatch(cfg.theme));
+            v
+        }
         DefaultsField::AutoApprove | DefaultsField::SkipExisting | DefaultsField::Cron => Vec::new(),
         DefaultsField::DryRun => vec![Span::styled("preview the next weekly run", muted())],
         DefaultsField::CronLog => {
@@ -1036,7 +1173,17 @@ fn defaults_value(app: &App, f: DefaultsField, selected: bool) -> Vec<Span<'stat
     }
 }
 
+/// Five `●` dots in the theme's accent / ok / warn / err / muted colours.
+fn theme_swatch(theme: Theme) -> Vec<Span<'static>> {
+    let p = theme.palette();
+    [p.accent, p.ok, p.warn, p.err, p.muted]
+        .into_iter()
+        .map(|c| Span::styled("●", Style::default().fg(c)))
+        .collect()
+}
+
 fn draw_defaults_row(frame: &mut Frame, app: &App, f: DefaultsField, area: Rect) {
+    hit(app, area, Target::DefaultsRow(f));
     let cfg = &app.config;
     let selected = app.defaults_field == f;
     let label_style = if selected { accent().add_modifier(Modifier::BOLD) } else { soft() };
@@ -1046,7 +1193,9 @@ fn draw_defaults_row(frame: &mut Frame, app: &App, f: DefaultsField, area: Rect)
     ];
     let value = spans_then(frame, area, label, 0);
     if let Some(e) = app.editing.as_ref().filter(|e| e.target == EditTarget::Setting(f)) {
-        draw_input(frame, &e.input, Rect { width: value.width.min(30), ..value }, false, true);
+        let field = Rect { width: value.width.min(30), ..value };
+        hit(app, field, Target::EditInput);
+        draw_input(frame, &e.input, field, false, true);
         return;
     }
     let (checked, note) = match f {
@@ -1058,13 +1207,25 @@ fn draw_defaults_row(frame: &mut Frame, app: &App, f: DefaultsField, area: Rect)
         DefaultsField::FromTime | DefaultsField::ToTime if selected => {
             let raw = if f == DefaultsField::FromTime { &cfg.from_time } else { &cfg.to_time };
             match parse_flexible_time(raw) {
-                Ok(t) => draw_time_stepper(frame, value, t),
+                Ok(t) => {
+                    draw_time_stepper(frame, value, t);
+                    // `◂ ` · ` 1:00 ` · `AM ` · ` ▸` — fixed widths.
+                    hit(app, slice(value, 0, 2), Target::DefaultsStep(f, -1));
+                    hit(app, slice(value, 9, 3), Target::DefaultsMeridiem(f));
+                    hit(app, slice(value, 12, 2), Target::DefaultsStep(f, 1));
+                }
                 Err(_) => frame.render_widget(Paragraph::new(Line::from(defaults_value(app, f, selected))), value),
             }
             return;
         }
         _ => {
-            let rest = spans_then(frame, value, defaults_value(app, f, selected), 2);
+            let spans = defaults_value(app, f, selected);
+            if selected && spans.first().is_some_and(|s| s.content == "‹ ") {
+                let text_w = spans.get(1).map_or(0, |s| s.width() as u16);
+                hit(app, slice(value, 0, 2), Target::DefaultsStep(f, -1));
+                hit(app, slice(value, 2 + text_w, 2), Target::DefaultsStep(f, 1));
+            }
+            let rest = spans_then(frame, value, spans, 2);
             if f == DefaultsField::RangeDays {
                 let (_, end) = cfg.default_dates(app.today);
                 let note = Span::styled(format!("→ {}", end.format("%a %d %b")), muted());
@@ -1087,6 +1248,8 @@ fn draw_defaults_row(frame: &mut Frame, app: &App, f: DefaultsField, area: Rect)
         Span::styled(if checked { "On" } else { "Off" }, if checked { Style::default() } else { muted() }),
         Span::styled(note, muted()),
     ]);
+    // `[✓] On` — the box and its label.
+    hit(app, slice(value, 0, 4 + label.width() as u16), Target::DefaultsToggle(f));
     frame.render_widget(checkbox(label, checked, selected), value);
 }
 
@@ -1115,33 +1278,85 @@ fn draw_cron_output(frame: &mut Frame, app: &App, out: Rect) {
         .iter()
         .map(|l| {
             let color = if l.contains("FAIL") || l.contains("ERROR") || l.contains("WARN") {
-                ERR
+                pal().err
             } else if l.contains("SKIP") {
-                MUTED
+                pal().muted
             } else if l.contains(" OK ") || l.contains("APPR") || l.contains("WOULD") {
-                OK
+                pal().ok
             } else {
-                SOFT
+                pal().soft
             };
             (Span::raw(""), l.trim().to_string(), Style::default().fg(color))
         })
         .collect();
-    draw_log_tail(frame, inner, entries);
+    draw_log_tail(frame, inner, entries, 0);
+}
+
+/// Rows of the Defaults view's two sections. Narrow terminals stack them; when even that is
+/// too tall (80×24 has 20 body rows for 13 + 1 + 7) the cron heading's spacer goes first,
+/// then the gap between the sections, and only then does the settings list scroll.
+struct DefaultsLayout {
+    left: Rect,
+    right: Rect,
+    /// Blank row between "Weekly auto-run" and its first row.
+    cron_gap: bool,
+}
+
+const DEFAULTS_CRON_ROWS: u16 = 6;
+
+fn defaults_layout(area: Rect) -> DefaultsLayout {
+    let settings_h = 2 + DefaultsField::SETTINGS.len() as u16;
+    if area.width >= 110 {
+        let [l, _, r] =
+            Layout::horizontal([Constraint::Length(58), Constraint::Length(3), Constraint::Min(30)]).areas(area);
+        return DefaultsLayout { left: l, right: r, cron_gap: true };
+    }
+    let cron_gap = area.height > settings_h + 1 + DEFAULTS_CRON_ROWS;
+    let cron_h = DEFAULTS_CRON_ROWS + u16::from(cron_gap);
+    let section_gap = u16::from(area.height > settings_h + cron_h);
+    let left_h = settings_h.min(area.height.saturating_sub(cron_h + section_gap)).max(3.min(area.height));
+    let [l, _, r] =
+        Layout::vertical([Constraint::Length(left_h), Constraint::Length(section_gap), Constraint::Min(0)]).areas(area);
+    DefaultsLayout { left: l, right: r, cron_gap }
+}
+
+/// The settings rows that fit in `list`, scrolled so the selected one stays visible, plus a
+/// scrollbar when some are hidden.
+fn draw_settings_list(frame: &mut Frame, app: &App, list: Rect) {
+    let all = &DefaultsField::SETTINGS;
+    let visible = (list.height as usize).min(all.len());
+    if visible == 0 {
+        return;
+    }
+    let overflow = visible < all.len();
+    let offset = all
+        .iter()
+        .position(|&f| f == app.defaults_field)
+        .map_or(0, |i| (i + 1).saturating_sub(visible))
+        .min(all.len() - visible);
+    let rows_area = Rect { width: list.width.saturating_sub(u16::from(overflow)), ..list };
+    let r = rows(rows_area, &vec![1; visible]);
+    for (&f, &row) in all[offset..offset + visible].iter().zip(&r) {
+        draw_defaults_row(frame, app, f, row);
+    }
+    if overflow {
+        let mut state = ScrollbarState::new(all.len() - visible + 1).position(offset);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_style(muted())
+                .thumb_style(accent()),
+            list,
+            &mut state,
+        );
+    }
 }
 
 fn draw_defaults(frame: &mut Frame, app: &App, area: Rect) {
-    let wide = area.width >= 110;
-    let settings_h = 2 + DefaultsField::SETTINGS.len() as u16;
-    let cron_h = 7;
-    let (left, right) = if wide {
-        let [l, _, r] =
-            Layout::horizontal([Constraint::Length(58), Constraint::Length(3), Constraint::Min(30)]).areas(area);
-        (l, r)
-    } else {
-        let [l, _, r] =
-            Layout::vertical([Constraint::Length(settings_h), Constraint::Length(1), Constraint::Min(0)]).areas(area);
-        (l, r)
-    };
+    hit(app, area, Target::Scroll(ScrollZone::Defaults));
+    let DefaultsLayout { left, right, cron_gap } = defaults_layout(area);
+    let cron_h = DEFAULTS_CRON_ROWS + u16::from(cron_gap);
     let in_cron = DefaultsField::CRON.contains(&app.defaults_field);
     // Below the cron rows when there is room; otherwise (narrow, short terminals) the output
     // takes the settings' place while a cron row is selected.
@@ -1158,14 +1373,15 @@ fn draw_defaults(frame: &mut Frame, app: &App, area: Rect) {
         draw_cron_output(frame, app, left);
     } else {
         heading(frame, left, "Defaults", Line::from(Span::styled("changes save automatically", muted())));
-        let r = rows(body_below(left, 2), &[1; DefaultsField::SETTINGS.len()]);
-        for (&f, &area) in DefaultsField::SETTINGS.iter().zip(&r) {
-            draw_defaults_row(frame, app, f, area);
-        }
+        draw_settings_list(frame, app, body_below(left, 2));
     }
 
     // Weekly auto-run
-    let r = rows(right, &[1, 1, 1, 1, 1, 1, 1]);
+    let mut r = rows(right, &vec![1; cron_h as usize]);
+    if !cron_gap {
+        // No spacer: an empty stand-in keeps the indices below, and every row moves up one.
+        r.insert(1, Rect::default());
+    }
     heading(frame, r[0], "Weekly auto-run", Line::from(Span::styled("Thu 2:00 PM IST", muted())));
     draw_defaults_row(frame, app, DefaultsField::Cron, r[2]);
     let (thu, from, to) = cron::next_run_window();
@@ -1231,7 +1447,7 @@ fn draw_fetch_state<T>(frame: &mut Frame, app: &App, area: Rect, state: &Fetch<'
             Span::styled(format!("Loading {noun}…"), soft()),
         ])],
         Fetch::Failed(e) => vec![
-            Line::from(Span::styled(format!("Couldn't load {noun}"), Style::default().fg(ERR).add_modifier(Modifier::BOLD))),
+            Line::from(Span::styled(format!("Couldn't load {noun}"), Style::default().fg(pal().err).add_modifier(Modifier::BOLD))),
             Line::default(),
             Line::from(Span::styled(truncate(e, w.saturating_mul(2).max(20)), muted())),
             Line::default(),
@@ -1302,11 +1518,11 @@ fn period_sub_label(p: &Period) -> String {
 fn period_badges(p: &Period, hl: Option<Highlight>) -> Line<'static> {
     let mut spans = Vec::new();
     if p.is_cancelled() {
-        spans.push(Span::styled("CANCELLED", Style::default().fg(ERR)));
+        spans.push(Span::styled("CANCELLED", Style::default().fg(pal().err)));
         return Line::from(spans);
     }
     match hl {
-        Some(Highlight::Now(_)) => spans.push(pill("NOW", ACCENT)),
+        Some(Highlight::Now(_)) => spans.push(pill("NOW", pal().accent)),
         Some(Highlight::Next(_)) => spans.push(Span::styled("NEXT", accent().add_modifier(Modifier::BOLD))),
         None => {}
     }
@@ -1314,7 +1530,7 @@ fn period_badges(p: &Period, hl: Option<Highlight>) -> Line<'static> {
         if !spans.is_empty() {
             spans.push(Span::raw(" "));
         }
-        spans.push(pill("✓ Attended", OK));
+        spans.push(pill("✓ Attended", pal().ok));
     }
     Line::from(spans)
 }
@@ -1353,7 +1569,7 @@ fn draw_period(view: &mut ScrollView, p: &Period, hl: Option<Highlight>, past: b
 
 fn holiday_line(day: &DayTimetable) -> Line<'static> {
     let h = &day.holidays[0];
-    let mut spans = vec![pill("HOLIDAY", WARN), Span::raw("  ")];
+    let mut spans = vec![pill("HOLIDAY", pal().warn), Span::raw("  ")];
     spans.push(Span::styled(if h.title.is_empty() { h.event_type.clone() } else { h.title.clone() }, strong()));
     if !h.title.is_empty() && !h.event_type.is_empty() {
         spans.push(Span::styled(format!("  ·  {}", h.event_type), muted()));
@@ -1376,7 +1592,7 @@ fn draw_day(frame: &mut Frame, app: &App, day: &DayTimetable, area: Rect) {
                 .collect::<Vec<_>>()
                 .join("  ·  ");
             let mut lines = vec![
-                Line::from(vec![pill("HOLIDAY", WARN), Span::raw("  "), Span::styled(title, strong())]),
+                Line::from(vec![pill("HOLIDAY", pal().warn), Span::raw("  "), Span::styled(title, strong())]),
                 Line::default(),
             ];
             if !sub.is_empty() {
@@ -1438,7 +1654,7 @@ fn draw_day(frame: &mut Frame, app: &App, day: &DayTimetable, area: Rect) {
 /// `Day · Week  w`, the active layout as a pill.
 fn mode_switcher(mode: TtMode) -> Vec<Span<'static>> {
     let tab = |label: &str, active: bool| {
-        if active { pill(label, ACCENT) } else { Span::styled(format!(" {label} "), muted()) }
+        if active { pill(label, pal().accent) } else { Span::styled(format!(" {label} "), muted()) }
     };
     vec![
         tab("Day", mode == TtMode::Day),
@@ -1480,6 +1696,25 @@ fn draw_tt_header(
     let (with_extra, summary) = choices
         .find(|(x, s)| nav_w + if *x { extra_w } else { 0 } + right_for(*s).width() + 3 <= area.width as usize)
         .unwrap_or((false, None));
+    // `◂  date  ▸` step; the switcher's `Day` / `Week` pick a layout and `w` toggles it.
+    let date_w = nav.get(1).map_or(0, |s| s.width() as u16);
+    hit(app, slice(top, 0, 3), Target::TtStep(-1));
+    hit(app, slice(top, 3 + date_w, 3), Target::TtStep(1));
+    let switch_w: Vec<u16> = switch.iter().map(|s| s.width() as u16).collect();
+    let mut x = top.width.saturating_sub(switch_w.iter().sum());
+    // ` Day ` `·` ` Week ` `  w` — the dot between them does nothing.
+    for (w, target) in switch_w.iter().zip([
+        Some(Target::TtMode(TtMode::Day)),
+        None,
+        Some(Target::TtMode(TtMode::Week)),
+        Some(Target::TtToggle),
+    ]) {
+        if let Some(target) = target {
+            hit(app, slice(top, x, *w), target);
+        }
+        x += w;
+    }
+
     let mut left = nav;
     if with_extra {
         left.extend(extra);
@@ -1489,6 +1724,7 @@ fn draw_tt_header(
 }
 
 fn draw_timetable(frame: &mut Frame, app: &App, area: Rect) {
+    hit(app, area, Target::Scroll(ScrollZone::Timetable));
     match app.tt_mode {
         TtMode::Day => draw_day_mode(frame, app, area),
         TtMode::Week => draw_week_mode(frame, app, area),
@@ -1632,9 +1868,9 @@ fn week_day_header(date: NaiveDate, selected: bool, today: bool, holiday: bool, 
     let style = if selected {
         accent().add_modifier(Modifier::BOLD)
     } else if holiday {
-        Style::default().fg(WARN)
+        Style::default().fg(pal().warn)
     } else if today {
-        Style::default().fg(OK).add_modifier(Modifier::BOLD)
+        Style::default().fg(pal().ok).add_modifier(Modifier::BOLD)
     } else {
         soft()
     };
@@ -1654,7 +1890,7 @@ fn week_day_header(date: NaiveDate, selected: bool, today: bool, holiday: bool, 
     Line::from(vec![
         Span::styled(pre, accent()),
         Span::styled(truncate(&label, w), style),
-        Span::styled(post, Style::default().fg(OK)),
+        Span::styled(post, Style::default().fg(pal().ok)),
     ])
 }
 
@@ -1711,7 +1947,7 @@ fn draw_week_detail(frame: &mut Frame, app: &App, week: &WeekTimetable, area: Re
     ];
     if let Some(h) = holidays.first() {
         head.push(Span::styled("  ·  ", muted()));
-        head.push(Span::styled(h.title.clone(), Style::default().fg(WARN)));
+        head.push(Span::styled(h.title.clone(), Style::default().fg(pal().warn)));
         if holidays.len() > 1 {
             head.push(Span::styled(format!(" +{}", holidays.len() - 1), muted()));
         }
@@ -1731,7 +1967,9 @@ fn draw_week_detail(frame: &mut Frame, app: &App, week: &WeekTimetable, area: Re
     let head_room = width.saturating_sub(hint.width() + 2);
     let r1 = Rect { height: 1, ..area };
     frame.render_widget(Paragraph::new(Line::from(fit_spans(head, head_room))), r1);
+    let hint_w = hint.width() as u16;
     frame.render_widget(Paragraph::new(hint).alignment(Alignment::Right), r1);
+    hit(app, slice(r1, r1.width.saturating_sub(hint_w), hint_w), Target::TtOpenDay);
 
     if area.height < 2 {
         return;
@@ -1751,7 +1989,7 @@ fn draw_week_detail(frame: &mut Frame, app: &App, week: &WeekTimetable, area: Re
         let style = if c.is_cancelled() {
             muted().add_modifier(Modifier::CROSSED_OUT)
         } else if c.is_live(now) {
-            Style::default().fg(OK).add_modifier(Modifier::BOLD)
+            Style::default().fg(pal().ok).add_modifier(Modifier::BOLD)
         } else {
             soft()
         };
@@ -1814,6 +2052,9 @@ fn draw_week(frame: &mut Frame, app: &App, week: &WeekTimetable, area: Rect) {
     );
     let mut rule = vec![Span::styled("─".repeat(cols.first_x as usize), muted())];
     for (i, d) in days.iter().enumerate() {
+        // The whole column (header, all-day lane and slots) selects that day.
+        let column = Rect::new(x0 + cols.first_x + i as u16 * cols.col_w, grid.y, cols.col_w, grid.height);
+        hit(app, column.intersection(grid), Target::WeekDay(*d));
         let header = week_day_header(*d, *d == sel, *d == now.date(), week.is_holiday(*d), cw);
         frame.render_widget(Paragraph::new(header), cols.cell(i, grid.y, x0));
         let seg = if *d == sel { accent().add_modifier(Modifier::BOLD) } else { muted() };
@@ -1836,7 +2077,7 @@ fn draw_week(frame: &mut Frame, app: &App, week: &WeekTimetable, area: Rect) {
                 let more = if hols.len() > 1 { format!(" +{}", hols.len() - 1) } else { String::new() };
                 let text = format!("{}{more}", truncate(&h.title, cw.saturating_sub(more.chars().count()).max(1)));
                 frame.render_widget(
-                    Paragraph::new(Span::styled(truncate(&text, cw), Style::default().fg(WARN))),
+                    Paragraph::new(Span::styled(truncate(&text, cw), Style::default().fg(pal().warn))),
                     cols.cell(i, y, x0),
                 );
             }
@@ -1849,7 +2090,7 @@ fn draw_week(frame: &mut Frame, app: &App, week: &WeekTimetable, area: Rect) {
         let slot_live = today_live
             && week.cell(now.date(), slot).iter().any(|c| c.is_live(now))
             && days.contains(&now.date());
-        let time_style = if slot_live { Style::default().fg(OK).add_modifier(Modifier::BOLD) } else { soft() };
+        let time_style = if slot_live { Style::default().fg(pal().ok).add_modifier(Modifier::BOLD) } else { soft() };
         view.render_widget(
             Paragraph::new(Span::styled(
                 format!("{:>w$}", truncate(&week_slot_label(slot, wide), cols.time_w as usize), w = cols.time_w as usize),
@@ -1868,7 +2109,7 @@ fn draw_week(frame: &mut Frame, app: &App, week: &WeekTimetable, area: Rect) {
             let style = if first.is_cancelled() {
                 muted().add_modifier(Modifier::CROSSED_OUT)
             } else if first.is_live(now) {
-                Style::default().fg(OK).add_modifier(Modifier::BOLD)
+                Style::default().fg(pal().ok).add_modifier(Modifier::BOLD)
             } else if *d == sel {
                 Style::default().add_modifier(Modifier::BOLD)
             } else {
@@ -1902,11 +2143,11 @@ fn draw_week(frame: &mut Frame, app: &App, week: &WeekTimetable, area: Rect) {
 /// Green ≥ target + 5, yellow within 5 points above target, red below.
 pub fn attendance_color(pct: f64, min: f64) -> Color {
     if pct >= min + 5.0 {
-        OK
+        pal().ok
     } else if pct >= min {
-        WARN
+        pal().warn
     } else {
-        ERR
+        pal().err
     }
 }
 
@@ -1921,10 +2162,10 @@ fn meter(pct: f64, width: usize, color: Color) -> Vec<Span<'static>> {
 fn margin_span(m: Margin) -> Span<'static> {
     match m {
         Margin::NoClasses => Span::styled("no classes", muted()),
-        Margin::CanSkip(0) => Span::styled("on edge", Style::default().fg(WARN)),
-        Margin::CanSkip(k) => Span::styled(format!("can skip +{k}"), Style::default().fg(OK)),
-        Margin::Attend(k) => Span::styled(format!("attend +{k}"), Style::default().fg(ERR).add_modifier(Modifier::BOLD)),
-        Margin::Unreachable => Span::styled("can't recover", Style::default().fg(ERR)),
+        Margin::CanSkip(0) => Span::styled("on edge", Style::default().fg(pal().warn)),
+        Margin::CanSkip(k) => Span::styled(format!("can skip +{k}"), Style::default().fg(pal().ok)),
+        Margin::Attend(k) => Span::styled(format!("attend +{k}"), Style::default().fg(pal().err).add_modifier(Modifier::BOLD)),
+        Margin::Unreachable => Span::styled("can't recover", Style::default().fg(pal().err)),
     }
 }
 
@@ -1944,7 +2185,7 @@ fn margin_sentence(m: Margin, min: f64) -> String {
 fn donut(present: u32, total: u32, color: Color) -> PieChart<'static> {
     PieChart::new(vec![
         PieSlice::new("present", f64::from(present), color),
-        PieSlice::new("missed", f64::from(total.saturating_sub(present)), Color::Indexed(238)),
+        PieSlice::new("missed", f64::from(total.saturating_sub(present)), pal().divider),
     ])
     .show_legend(false)
     .show_percentages(false)
@@ -1960,7 +2201,7 @@ fn stat_block(frame: &mut Frame, area: Rect, title: &str, value: Line<'static>, 
 }
 
 fn pct_stat(pct: f64, present: u32, total: u32, min: f64, width: u16) -> (Line<'static>, Line<'static>) {
-    let color = if total == 0 && pct == 0.0 { MUTED } else { attendance_color(pct, min) };
+    let color = if total == 0 && pct == 0.0 { pal().muted } else { attendance_color(pct, min) };
     let value = Line::from(vec![
         Span::styled(format!("{pct:.1}%"), Style::default().fg(color).add_modifier(Modifier::BOLD)),
         Span::styled(format!("  {present}/{total}"), muted()),
@@ -1994,10 +2235,10 @@ fn draw_attendance_strip(frame: &mut Frame, a: &AttendanceSummary, min: f64, are
     } else if below > 0 {
         Line::from(Span::styled(
             format!("{below} subject{} below", if below == 1 { "" } else { "s" }),
-            Style::default().fg(ERR),
+            Style::default().fg(pal().err),
         ))
     } else {
-        Line::from(Span::styled("✓ all on track", Style::default().fg(OK)))
+        Line::from(Span::styled("✓ all on track", Style::default().fg(pal().ok)))
     };
     let target = if donuts { Rect { y: cols[2].y + 1, ..cols[2] } } else { cols[2] };
     stat_block(
@@ -2020,6 +2261,7 @@ fn draw_subjects(frame: &mut Frame, app: &App, a: &AttendanceSummary, min: f64, 
         ])
     };
     heading(frame, area, "Subjects", right);
+    hit(app, area, Target::Scroll(ScrollZone::Subjects));
     let body = body_below(area, 2);
     if a.subjects.is_empty() {
         frame.render_widget(Paragraph::new(Span::styled("No subject-wise attendance yet.", soft())), body);
@@ -2050,7 +2292,7 @@ fn draw_subjects(frame: &mut Frame, app: &App, a: &AttendanceSummary, min: f64, 
         .iter()
         .map(|sub| {
             let pct = sub.pct();
-            let color = if sub.all == 0 { MUTED } else { attendance_color(pct, min) };
+            let color = if sub.all == 0 { pal().muted } else { attendance_color(pct, min) };
             let mut cells = Vec::new();
             if show_code {
                 cells.push(Cell::from(Span::styled(truncate(&sub.code, code_w), muted())));
@@ -2079,11 +2321,12 @@ fn draw_subjects(frame: &mut Frame, app: &App, a: &AttendanceSummary, min: f64, 
     let table = Table::new(body_rows, widths)
         .header(header)
         .column_spacing(spacing as u16)
-        .row_highlight_style(Style::default().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD))
+        .row_highlight_style(Style::default().bg(pal().highlight_bg).add_modifier(Modifier::BOLD))
         .highlight_symbol(Span::styled("▸ ", accent()));
     let mut state = TableState::default();
     state.select(Some(app.att_idx.min(a.subjects.len() - 1)));
     frame.render_stateful_widget(table, table_area, &mut state);
+    table_row_hits(app, table_area, state.offset(), a.subjects.len(), Target::Subject);
 
     if detail_h > 0
         && let Some(sub) = a.subjects.get(app.att_idx)
@@ -2129,6 +2372,20 @@ fn draw_attendance_log(frame: &mut Frame, app: &App, area: Rect) {
     };
     left.push(Span::styled(truncate(&title, room), strong()));
     let top = Rect { height: 1, ..area };
+    hit(app, area, Target::Scroll(ScrollZone::AttendanceLog));
+    hit(app, slice(top, 0, Line::from(left.clone()).width() as u16), Target::LogBack);
+    // Filter tabs, right-aligned: `Absent 2  Present 1  All 3`.
+    let mut x = top.width.saturating_sub(tabs.width() as u16);
+    let mut filters = LogFilter::ALL.iter();
+    for span in &tabs.spans {
+        let w = span.width() as u16;
+        if span.content != "  "
+            && let Some(f) = filters.next()
+        {
+            hit(app, slice(top, x, w), Target::LogFilter(*f));
+        }
+        x += w;
+    }
     frame.render_widget(Paragraph::new(Line::from(left)), top);
     frame.render_widget(Paragraph::new(tabs).alignment(Alignment::Right), top);
 
@@ -2144,7 +2401,7 @@ fn draw_attendance_log(frame: &mut Frame, app: &App, area: Rect) {
     let visible = app.visible_log();
     if visible.is_empty() {
         let msg = match log.filter {
-            LogFilter::Absent => Span::styled("No absences — every class attended.", Style::default().fg(OK)),
+            LogFilter::Absent => Span::styled("No absences — every class attended.", Style::default().fg(pal().ok)),
             LogFilter::Present => Span::styled("No classes marked present yet.", soft()),
             LogFilter::All => Span::styled("No attendance recorded for this subject yet.", soft()),
         };
@@ -2176,9 +2433,9 @@ fn draw_attendance_log(frame: &mut Frame, app: &App, area: Rect) {
         .map(|(i, e)| {
             let date = e.date().map(|d| d.format("%a %d %b %Y").to_string()).unwrap_or_else(|| e.for_date.clone());
             let status = if e.present {
-                Span::styled("● Present", Style::default().fg(OK))
+                Span::styled("● Present", Style::default().fg(pal().ok))
             } else {
-                Span::styled("○ Absent", Style::default().fg(ERR).add_modifier(Modifier::BOLD))
+                Span::styled("○ Absent", Style::default().fg(pal().err).add_modifier(Modifier::BOLD))
             };
             let is_sel = i == selected;
             let mut cells = vec![
@@ -2193,7 +2450,7 @@ fn draw_attendance_log(frame: &mut Frame, app: &App, area: Rect) {
                 cells.push(Cell::from(Span::styled(e.leave_label(), muted())));
             }
             let row = Row::new(cells);
-            if is_sel { row.style(Style::default().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD)) } else { row }
+            if is_sel { row.style(Style::default().bg(pal().highlight_bg).add_modifier(Modifier::BOLD)) } else { row }
         })
         .collect();
     let mut widths = vec![Constraint::Length(17), Constraint::Length(19), Constraint::Length(10)];
@@ -2216,6 +2473,9 @@ fn draw_attendance_log(frame: &mut Frame, app: &App, area: Rect) {
     view.render_widget(Table::new(rows_vec, widths).column_spacing(3), content);
     let mut state = ScrollViewState::with_offset(Position::new(0, scroll as u16));
     frame.render_stateful_widget(view, rows_area, &mut state);
+    for (k, i) in (scroll..visible.len()).take(rows_area.height as usize).enumerate() {
+        hit(app, row_at(rows_area, rows_area.y + k as u16), Target::LogRow(i));
+    }
 }
 
 fn draw_attendance(frame: &mut Frame, app: &App, area: Rect) {
@@ -2276,7 +2536,7 @@ fn draw_od_modal(frame: &mut Frame, app: &App, area: Rect) {
     lines.push(od_row("Time", vec![Span::styled(if time.is_empty() { "—".into() } else { time }, soft())]));
 
     let leave = app.od_leave();
-    let chip = Style::default().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD);
+    let chip = Style::default().bg(pal().chip_bg).add_modifier(Modifier::BOLD);
     let mut leave_spans =
         vec![Span::styled("‹", accent()), Span::styled(format!(" {} ", leave.code), chip), Span::styled("›", accent())];
     if !leave.text.is_empty() && !leave.text.eq_ignore_ascii_case(&leave.code) {
@@ -2285,11 +2545,16 @@ fn draw_od_modal(frame: &mut Frame, app: &App, area: Rect) {
     if app.leave_types_loading {
         leave_spans.push(Span::styled(format!("  {} loading types", spinner(app)), muted()));
     } else if app.leave_types_error.is_some() {
-        leave_spans.push(Span::styled("  couldn't load types", Style::default().fg(WARN)));
+        leave_spans.push(Span::styled("  couldn't load types", Style::default().fg(pal().warn)));
     } else if app.leave_choices().len() > 1 {
         leave_spans.push(Span::styled("  tab", soft().bold()));
         leave_spans.push(Span::styled(" change", muted()));
     }
+    // Click regions, as (line, x offset in the content, width, target) until the popup is placed.
+    let mut regions: Vec<(usize, u16, u16, Target)> = Vec::new();
+    let chip_w = leave_spans.get(1).map_or(0, |s| s.width() as u16);
+    regions.push((lines.len(), label_w as u16, 1, Target::OdLeaveStep(-1)));
+    regions.push((lines.len(), label_w as u16 + 1, chip_w + 1, Target::OdLeaveStep(1)));
     lines.push(od_row("Leave", leave_spans));
     lines.push(Line::default());
 
@@ -2305,7 +2570,7 @@ fn draw_od_modal(frame: &mut Frame, app: &App, area: Rect) {
     lines.push(Line::from(vec![section("Periods"), Span::raw("  "), Span::styled(note, muted())]));
     match &periods_state {
         Fetch::Ready(p) if p.is_empty() => {
-            lines.push(Line::from(Span::styled("MyCamu lists no periods for this day.", Style::default().fg(WARN))));
+            lines.push(Line::from(Span::styled("MyCamu lists no periods for this day.", Style::default().fg(pal().warn))));
         }
         Fetch::Ready(p) => {
             let start = form.cursor.saturating_sub(room - 1).min(p.len().saturating_sub(room));
@@ -2323,7 +2588,7 @@ fn draw_od_modal(frame: &mut Frame, app: &App, area: Rect) {
                 let mut spans = vec![
                     Span::styled(if at { "▸ " } else { "  " }, accent()),
                     if on {
-                        Span::styled("[✓] ", Style::default().fg(OK).add_modifier(Modifier::BOLD))
+                        Span::styled("[✓] ", Style::default().fg(pal().ok).add_modifier(Modifier::BOLD))
                     } else {
                         Span::styled("[ ] ", muted())
                     },
@@ -2345,13 +2610,14 @@ fn draw_od_modal(frame: &mut Frame, app: &App, area: Rect) {
                     let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
                     line = Line::from(Span::styled(truncate(&text, w), name_style));
                 }
-                lines.push(if at { line.style(Style::default().bg(Color::Indexed(236))) } else { line });
+                regions.push((lines.len(), 0, w as u16, Target::OdPeriod(i)));
+                lines.push(if at { line.style(Style::default().bg(pal().highlight_bg)) } else { line });
             }
         }
         Fetch::Failed(e) => {
             lines.push(Line::from(Span::styled(
                 truncate(&format!("Couldn't load periods: {e}"), w),
-                Style::default().fg(ERR),
+                Style::default().fg(pal().err),
             )));
         }
         _ => lines.push(Line::from(vec![
@@ -2369,7 +2635,7 @@ fn draw_od_modal(frame: &mut Frame, app: &App, area: Rect) {
     lines.push(Line::from(reason_label));
     lines.push(Line::default());
     if let Some(err) = &form.error {
-        lines.push(Line::from(Span::styled(truncate(err, w), Style::default().fg(ERR))));
+        lines.push(Line::from(Span::styled(truncate(err, w), Style::default().fg(pal().err))));
     }
     let hint = if form.submitting {
         Line::from(vec![
@@ -2385,6 +2651,19 @@ fn draw_od_modal(frame: &mut Frame, app: &App, area: Rect) {
         let line = Line::from(spans);
         if line.width() > w { Line::from(key_hint("↵", "apply").into_iter().chain(key_hint("esc", "close")).collect::<Vec<_>>()) } else { line }
     };
+    // `↵ apply` and `esc close` work as buttons.
+    let mut x = (w as u16).saturating_sub(hint.width() as u16);
+    for pair in hint.spans.windows(2) {
+        let target = match pair[0].content.as_ref() {
+            "↵" if !form.submitting => Some(Target::OdApply),
+            "esc" => Some(Target::OdClose),
+            _ => None,
+        };
+        if let Some(t) = target {
+            regions.push((lines.len(), x, (pair[0].width() + pair[1].width()) as u16, t));
+        }
+        x += pair[0].width() as u16;
+    }
     lines.push(hint.alignment(Alignment::Right));
 
     let height = lines.len().min(max_h);
@@ -2405,16 +2684,25 @@ fn draw_od_modal(frame: &mut Frame, app: &App, area: Rect) {
     let Some(pa) = *state.area() else {
         return;
     };
+    modal_hits(app, frame.area(), pa);
+    hit(app, pa, Target::Scroll(ScrollZone::OdPeriods));
+    let content = Rect { x: pa.x + 2, y: pa.y + 1, width: pa.width.saturating_sub(4), height: pa.height.saturating_sub(2) };
+    for (line, x, w, target) in regions {
+        if line < height {
+            hit(app, slice(row_at(content, content.y + line as u16), x, w), target);
+        }
+    }
     let y = pa.y + 1 + reason_row as u16;
     if reason_row >= height || y >= pa.bottom().saturating_sub(1) {
         return;
     }
     let x = pa.x + 2 + label_w as u16;
     let field = Rect { x, y, width: (pa.right().saturating_sub(2)).saturating_sub(x), height: 1 };
+    hit(app, row_at(content, y), Target::OdReason);
     let focused = form.focus == OdFocus::Reason && !form.submitting;
     if form.reason.value().is_empty() && focused {
         let ph = Paragraph::new(Span::styled("type or paste why (cmd/ctrl+v)", muted()))
-            .style(Style::default().bg(Color::Indexed(236)));
+            .style(Style::default().bg(pal().chip_bg));
         frame.render_widget(ph, field);
         frame.set_cursor_position(Position::new(field.x, field.y));
     } else {
@@ -2469,6 +2757,7 @@ fn draw_leave(frame: &mut Frame, app: &App, area: Rect) {
 
 /// `▸ Label    ` and the rest of the row.
 fn lv_label(frame: &mut Frame, app: &App, area: Rect, field: LeaveField) -> Rect {
+    hit(app, area, Target::LeaveRow(field));
     let focused = app.lv.field == field;
     let style = if focused { accent().add_modifier(Modifier::BOLD) } else { muted() };
     spans_then(
@@ -2480,6 +2769,13 @@ fn lv_label(frame: &mut Frame, app: &App, area: Rect, field: LeaveField) -> Rect
         ],
         0,
     )
+}
+
+/// `‹` / `›` of a `‹ value ›` cycler drawn at the start of `value`.
+fn lv_cycler_hits(app: &App, value: Rect, spans: &[Span<'static>], field: LeaveField) {
+    let text_w = spans.get(1).map_or(0, |s| s.width() as u16);
+    hit(app, slice(value, 0, 2), Target::LeaveStep(field, -1));
+    hit(app, slice(value, 2 + text_w, 2), Target::LeaveStep(field, 1));
 }
 
 /// `‹ value ›` (accented arrows when focused).
@@ -2496,6 +2792,7 @@ fn draw_lv_date(frame: &mut Frame, app: &App, area: Rect, field: LeaveField) {
     let value = lv_label(frame, app, area, field);
     if let Some(e) = app.editing.as_ref().filter(|e| e.target == EditTarget::Leave(field)) {
         let input = Rect { width: value.width.min(20), ..value };
+        hit(app, input, Target::EditInput);
         draw_input(frame, &e.input, input, false, true);
         let hint = Rect { x: input.right(), width: value.width - input.width, ..value };
         frame.render_widget(Paragraph::new(Span::styled("  17 Dec 2026 · 2026-12-17", muted())), hint);
@@ -2520,11 +2817,13 @@ fn draw_lv_date(frame: &mut Frame, app: &App, area: Rect, field: LeaveField) {
         d.format("%a, %-d %b %Y").to_string()
     };
     let mut spans = lv_cycler(text, lv.field == field);
+    lv_cycler_hits(app, value, &spans, field);
     spans.push(Span::styled(suffix, muted()));
     frame.render_widget(Paragraph::new(Line::from(spans)), value);
 }
 
 fn draw_leave_form(frame: &mut Frame, app: &App, area: Rect, k: u16) {
+    hit(app, area, Target::Scroll(ScrollZone::LeaveForm));
     let lv = &app.lv;
     let leave = app.lv_leave();
     let right = if app.leave_types_loading {
@@ -2552,18 +2851,21 @@ fn draw_leave_form(frame: &mut Frame, app: &App, area: Rect, k: u16) {
     let row = next();
     let value = lv_label(frame, app, row, LeaveField::Type);
     let mut spans = lv_cycler(leave.short().to_string(), lv.field == LeaveField::Type);
+    lv_cycler_hits(app, value, &spans, LeaveField::Type);
     if !leave.text.is_empty() && !leave.text.eq_ignore_ascii_case(leave.short()) {
         spans.push(Span::styled(format!("  {}", truncate(&leave.text, 22)), soft()));
     }
     if app.leave_types_error.is_some() {
-        spans.push(Span::styled("  couldn't load types", Style::default().fg(WARN)));
+        spans.push(Span::styled("  couldn't load types", Style::default().fg(pal().warn)));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), value);
 
     // Scope
     let row = next();
     let value = lv_label(frame, app, row, LeaveField::Scope);
-    frame.render_widget(Paragraph::new(Line::from(lv_cycler(lv.scope.label().into(), lv.field == LeaveField::Scope))), value);
+    let spans = lv_cycler(lv.scope.label().into(), lv.field == LeaveField::Scope);
+    lv_cycler_hits(app, value, &spans, LeaveField::Scope);
+    frame.render_widget(Paragraph::new(Line::from(spans)), value);
 
     draw_lv_date(frame, app, next(), LeaveField::Start);
     draw_lv_date(frame, app, next(), LeaveField::End);
@@ -2575,6 +2877,7 @@ fn draw_leave_form(frame: &mut Frame, app: &App, area: Rect, k: u16) {
             let row = next();
             let value = lv_label(frame, app, row, LeaveField::Session);
             let mut spans = lv_cycler(lv.session.code().into(), lv.field == LeaveField::Session);
+            lv_cycler_hits(app, value, &spans, LeaveField::Session);
             let note = if lv.session == crate::leave::Session::Am { "  morning" } else { "  afternoon" };
             spans.push(Span::styled(note, muted()));
             frame.render_widget(Paragraph::new(Line::from(spans)), value);
@@ -2592,7 +2895,7 @@ fn draw_leave_form(frame: &mut Frame, app: &App, area: Rect, k: u16) {
     let focused = lv.field == LeaveField::Reason && !lv.submitting && app.editing.is_none();
     if lv.reason.value().is_empty() && focused {
         let ph = Paragraph::new(Span::styled("type or paste why (cmd/ctrl+v)", muted()))
-            .style(Style::default().bg(Color::Indexed(236)));
+            .style(Style::default().bg(pal().chip_bg));
         frame.render_widget(ph, value);
         frame.set_cursor_position(Position::new(value.x, value.y));
     } else {
@@ -2603,25 +2906,26 @@ fn draw_leave_form(frame: &mut Frame, app: &App, area: Rect, k: u16) {
     let row = next();
     if let Some(err) = &lv.error {
         let text = truncate(err, (row.width as usize).saturating_sub(2));
-        frame.render_widget(Paragraph::new(Span::styled(format!("  {text}"), Style::default().fg(ERR))), row);
+        frame.render_widget(Paragraph::new(Span::styled(format!("  {text}"), Style::default().fg(pal().err))), row);
     }
 
     // Apply
     let row = next();
+    hit(app, row, Target::LeaveRow(LeaveField::Submit));
     let focused = lv.field == LeaveField::Submit;
     let line = if lv.submitting {
         Line::from(vec![
             Span::raw("  "),
             Span::styled(
                 format!(" {} Applying {}… ", spinner(app), leave.short()),
-                Style::default().fg(WARN).add_modifier(Modifier::BOLD),
+                Style::default().fg(pal().warn).add_modifier(Modifier::BOLD),
             ),
         ])
     } else {
         let style = if focused {
-            Style::default().fg(Color::Black).bg(OK).add_modifier(Modifier::BOLD)
+            Style::default().fg(pal().text_on_accent).bg(pal().ok).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(OK).add_modifier(Modifier::BOLD)
+            Style::default().fg(pal().ok).add_modifier(Modifier::BOLD)
         };
         let days = (lv.end - lv.start).num_days() + 1;
         let detail = match lv.scope {
@@ -2632,9 +2936,11 @@ fn draw_leave_form(frame: &mut Frame, app: &App, area: Rect, k: u16) {
                 format!("{n} period{}", if n == 1 { "" } else { "s" })
             }
         };
+        let button = Span::styled(format!(" ▶ Apply {} ", truncate(leave.short(), 16)), style);
+        hit(app, slice(row, 2, button.width() as u16), Target::LeaveSubmit);
         Line::from(vec![
             Span::styled(if focused { "▸ " } else { "  " }, accent()),
-            Span::styled(format!(" ▶ Apply {} ", truncate(leave.short(), 16)), style),
+            button,
             Span::styled(format!("   {detail}"), muted()),
         ])
     };
@@ -2645,9 +2951,10 @@ fn draw_leave_form(frame: &mut Frame, app: &App, area: Rect, k: u16) {
 fn draw_lv_periods(frame: &mut Frame, app: &App, head: Rect, list: Rect) {
     let lv = &app.lv;
     let value = lv_label(frame, app, head, LeaveField::Periods);
+    hit(app, head.union(list), Target::Scroll(ScrollZone::LeavePeriods));
     let state = app.lv_periods_state();
     let note: Line = match &state {
-        Fetch::Ready(p) if p.is_empty() => Line::from(Span::styled("none listed for these dates", Style::default().fg(WARN))),
+        Fetch::Ready(p) if p.is_empty() => Line::from(Span::styled("none listed for these dates", Style::default().fg(pal().warn))),
         Fetch::Ready(p) => Line::from(vec![
             Span::styled(format!("{} of {} selected", app.lv_selected_ids().len(), p.len()), soft()),
             Span::styled("  ·  space toggle · a all", muted()),
@@ -2656,7 +2963,7 @@ fn draw_lv_periods(frame: &mut Frame, app: &App, head: Rect, list: Rect) {
             Span::styled(format!("{} ", spinner(app)), accent()),
             Span::styled("loading periods…", muted()),
         ]),
-        Fetch::Failed(_) => Line::from(Span::styled("couldn't load · r retries", Style::default().fg(ERR))),
+        Fetch::Failed(_) => Line::from(Span::styled("couldn't load · r retries", Style::default().fg(pal().err))),
         Fetch::NotSignedIn => Line::from(Span::styled("sign in to load periods", muted())),
         Fetch::NeedsResignIn => Line::from(Span::styled("ctrl+l: sign in once more", muted())),
     };
@@ -2684,6 +2991,7 @@ fn draw_lv_periods(frame: &mut Frame, app: &App, head: Rect, list: Rect) {
         .clamp(0, 12);
     for (row, (i, p)) in periods.iter().enumerate().skip(start).take(room).enumerate() {
         let r = Rect { y: list.y + row as u16, height: 1, ..list };
+        hit(app, r, Target::LeavePeriod(i));
         let at = focused && i == lv.cursor;
         let on = lv.selected.contains(&p.id);
         let rest = spans_then(
@@ -2712,7 +3020,7 @@ fn draw_lv_periods(frame: &mut Frame, app: &App, head: Rect, list: Rect) {
             line = Line::from(Span::styled(truncate(&text, room), soft()));
         }
         if at {
-            frame.render_widget(Block::new().style(Style::default().bg(Color::Indexed(236))), rest);
+            frame.render_widget(Block::new().style(Style::default().bg(pal().highlight_bg)), rest);
         }
         frame.render_widget(checkbox(line, on, at), rest);
     }
@@ -2721,9 +3029,9 @@ fn draw_lv_periods(frame: &mut Frame, app: &App, head: Rect, list: Rect) {
 /// `● Submitted` / `● Approved` / `● Rejected` / `○ Cancelled`.
 fn leave_status_badge(rec: &LeaveRecord) -> Span<'static> {
     match rec.status_kind() {
-        LeaveStatus::Submitted => Span::styled("● Submitted", Style::default().fg(WARN)),
-        LeaveStatus::Approved => Span::styled("● Approved", Style::default().fg(OK)),
-        LeaveStatus::Rejected => Span::styled("● Rejected", Style::default().fg(ERR)),
+        LeaveStatus::Submitted => Span::styled("● Submitted", Style::default().fg(pal().warn)),
+        LeaveStatus::Approved => Span::styled("● Approved", Style::default().fg(pal().ok)),
+        LeaveStatus::Rejected => Span::styled("● Rejected", Style::default().fg(pal().err)),
         LeaveStatus::Cancelled => Span::styled("○ Cancelled", muted()),
         LeaveStatus::Other => Span::styled(format!("● {}", truncate(&rec.status, 9)), soft()),
     }
@@ -2732,7 +3040,7 @@ fn leave_status_badge(rec: &LeaveRecord) -> Span<'static> {
 fn leave_type_pill(rec: &LeaveRecord) -> Span<'static> {
     let ty = if rec.leave_type.is_empty() { "Leave" } else { rec.leave_type.as_str() };
     let inactive = matches!(rec.status_kind(), LeaveStatus::Cancelled | LeaveStatus::Rejected);
-    pill(&truncate(ty, 8), if inactive { Color::Indexed(240) } else { ACCENT })
+    pill(&truncate(ty, 8), if inactive { pal().inactive } else { pal().accent })
 }
 
 fn draw_recent_leaves(frame: &mut Frame, app: &App, area: Rect) {
@@ -2750,6 +3058,7 @@ fn draw_recent_leaves(frame: &mut Frame, app: &App, area: Rect) {
         ])
     };
     heading(frame, Rect { height: 1, ..area }, "Recent leaves & ODs", right);
+    hit(app, area, Target::Scroll(ScrollZone::LeaveRecent));
     let body = body_below(area, 2);
     if body.height == 0 {
         return;
@@ -2784,7 +3093,7 @@ fn draw_recent_leaves(frame: &mut Frame, app: &App, area: Rect) {
                 Cell::from(Span::styled(rec.reason.clone(), if dim { muted() } else { soft() })),
                 Cell::from(leave_status_badge(rec)),
             ]);
-            if at { row.style(Style::default().bg(Color::Indexed(236)).add_modifier(Modifier::BOLD)) } else { row }
+            if at { row.style(Style::default().bg(pal().highlight_bg).add_modifier(Modifier::BOLD)) } else { row }
         })
         .collect();
     let widths = [Constraint::Length(date_w), Constraint::Length(10), Constraint::Min(4), Constraint::Length(11)];
@@ -2793,6 +3102,9 @@ fn draw_recent_leaves(frame: &mut Frame, app: &App, area: Rect) {
     view.render_widget(Table::new(rows_vec, widths).column_spacing(2), content);
     let mut state = ScrollViewState::with_offset(Position::new(0, scroll as u16));
     frame.render_stateful_widget(view, rows_area, &mut state);
+    for (k, i) in (scroll..n).take(rows_area.height as usize).enumerate() {
+        hit(app, row_at(rows_area, rows_area.y + k as u16), Target::LeaveRecent(i));
+    }
 
     if detail_h > 0
         && let Some(rec) = app.leaves.get(selected)
@@ -2800,7 +3112,7 @@ fn draw_recent_leaves(frame: &mut Frame, app: &App, area: Rect) {
         let d = Rect { y: rows_area.bottom() + 1, height: 1, ..body };
         let mut spans = vec![Span::raw("  ")];
         if !rec.reject_reason.is_empty() {
-            spans.push(Span::styled(format!("rejected: {}", rec.reject_reason), Style::default().fg(ERR)));
+            spans.push(Span::styled(format!("rejected: {}", rec.reject_reason), Style::default().fg(pal().err)));
         } else if rec.can_cancel() {
             spans.push(Span::styled("c", soft().bold()));
             spans.push(Span::styled(" cancels this leave", muted()));
@@ -2818,26 +3130,28 @@ fn draw_recent_leaves(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 /// `Cancel OD for Thu 17 Dec?` — the `tui-popup` confirmation over the Leave view.
-fn draw_leave_cancel_confirm(frame: &mut Frame, rec: &LeaveRecord, area: Rect) {
+fn draw_leave_cancel_confirm(frame: &mut Frame, app: &App, rec: &LeaveRecord, area: Rect) {
     let ty = if rec.leave_type.is_empty() { "leave" } else { rec.leave_type.as_str() };
     let lines = vec![
         Line::from(Span::styled(format!("Cancel {ty} for {}?", rec.range_words()), strong())),
         Line::from(Span::styled(truncate(&format!("“{}”  ·  {}", rec.reason, rec.status_kind().label()), 52), muted())),
         Line::default(),
         Line::from(vec![
-            Span::styled("y", Style::default().fg(ERR).add_modifier(Modifier::BOLD)),
+            Span::styled("y", Style::default().fg(pal().err).add_modifier(Modifier::BOLD)),
             Span::styled(" cancel leave     ", muted()),
             Span::styled("any key", soft().add_modifier(Modifier::BOLD)),
             Span::styled(" keep it", muted()),
         ]),
     ];
-    draw_modal(frame, area, Line::from(Span::styled(" cancel leave ", soft())), Style::default().fg(WARN), lines, 0);
+    let modal = draw_modal(frame, area, Line::from(Span::styled(" cancel leave ", soft())), Style::default().fg(pal().warn), lines, 0);
+    confirm_hits(app, frame.area(), modal, "cancel leave");
 }
 
 // ───────────────────────────── login ─────────────────────────────
 
 /// `▸ Email     you@example.com` — the label, then a `tui-input` field (masked for secrets).
 fn draw_login_field(frame: &mut Frame, app: &App, area: Rect, field: LoginField, label: &str, input: &Input) {
+    hit(app, area, Target::LoginField(field));
     let focused = app.login_field == field;
     let label_style = if focused { accent().add_modifier(Modifier::BOLD) } else { muted() };
     let mut value = spans_then(
@@ -2899,6 +3213,7 @@ fn draw_login(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled("Remember on this device", if focused { strong() } else { soft() }),
             Span::styled("  (for weekly auto-run)", muted()),
         ]);
+        hit(app, slice(r[6], 0, 2 + 4 + label.width() as u16), Target::LoginField(LoginField::Remember));
         frame.render_widget(checkbox(label, app.remember_creds, focused), rest);
     }
 
@@ -2911,11 +3226,12 @@ fn draw_login(frame: &mut Frame, app: &App, area: Rect) {
         " Sign in ".to_string()
     };
     let style = if submit_focused || app.busy {
-        Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
+        Style::default().fg(pal().text_on_accent).bg(pal().accent).add_modifier(Modifier::BOLD)
     } else {
         accent().add_modifier(Modifier::BOLD)
     };
     let submit_row = if app.cookie_mode { r[7] } else { r[8] };
+    hit(app, slice(submit_row, 0, 2 + label.chars().count() as u16 + 3), Target::LoginField(LoginField::Submit));
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(if submit_focused { "▸ " } else { "  " }, accent()),
@@ -2926,7 +3242,7 @@ fn draw_login(frame: &mut Frame, app: &App, area: Rect) {
     );
 
     let hint = if let Some(err) = &app.login_error {
-        Line::from(Span::styled(truncate(err, inner.width as usize * 2), Style::default().fg(ERR)))
+        Line::from(Span::styled(truncate(err, inner.width as usize * 2), Style::default().fg(pal().err)))
     } else if app.cookie_mode {
         Line::from(vec![Span::styled("ctrl+k", soft().bold()), Span::styled(" back to password sign-in", muted())])
     } else {
@@ -2937,6 +3253,9 @@ fn draw_login(frame: &mut Frame, app: &App, area: Rect) {
         ])
     };
     let hint_area = body_below(inner, submit_row.y + 2 - inner.y);
+    if app.login_error.is_none() {
+        hit(app, row_at(hint_area, hint_area.y), Target::LoginCookieToggle);
+    }
     frame.render_widget(Paragraph::new(hint).wrap(Wrap { trim: false }), hint_area);
 
     // Footer under the card
@@ -3020,6 +3339,7 @@ fn help_group(view: View) -> (&'static str, &'static [(&'static str, &'static st
                 ("← → ↵", "change (auto-saves)"),
                 ("time  ← → / [ ]", "±30 / ±15 minutes"),
                 ("time  h H · space", "±1 hour · AM/PM"),
+                ("theme  ← → ↵", "cycle the colour theme (live)"),
                 ("t", "toggle weekly auto-run"),
                 ("x / l", "dry run / cron.log"),
             ],
@@ -3033,6 +3353,8 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
         "Everywhere",
         &[
             ("1–6 / tab", "switch view"),
+            ("ctrl+p", "command palette (fuzzy search)"),
+            ("mouse", "click tabs · rows · ‹ › · buttons; wheel"),
             ("ctrl+s", "run now (apply on Leave)"),
             ("ctrl+r", "refresh passes & leaves"),
             ("ctrl+l", "sign in / switch account"),
@@ -3055,7 +3377,155 @@ fn draw_help(frame: &mut Frame, app: &App, area: Rect) {
     }
     lines.push(Line::default());
     lines.push(Line::from(Span::styled("any key closes", muted())).alignment(Alignment::Right));
-    draw_modal(frame, area, Line::from(Span::styled(" keys ", soft())), muted(), lines, 56);
+    let modal = draw_modal(frame, area, Line::from(Span::styled(" keys ", soft())), muted(), lines, 56);
+    modal_hits(app, area, modal);
+}
+
+// ───────────────────────────── command palette ─────────────────────────────
+
+/// Most result rows the palette shows at once.
+const PALETTE_MAX_ROWS: u16 = 12;
+
+fn category_style(c: Category) -> Style {
+    let fg = match c {
+        Category::View => pal().accent,
+        Category::Action => pal().ok,
+        Category::Theme => pal().accent_alt,
+        Category::Subject => pal().warn,
+    };
+    Style::default().fg(fg).bg(pal().chip_bg).add_modifier(Modifier::BOLD)
+}
+
+/// `title` cut to `room` columns, with the fuzzy-matched chars in the accent colour.
+fn highlighted_title(title: &str, indices: &[usize], room: usize, base: Style) -> Vec<Span<'static>> {
+    let shown = truncate(title, room);
+    let cut = if shown.chars().count() < title.chars().count() { shown.chars().count() - 1 } else { usize::MAX };
+    let hl = accent().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut run = String::new();
+    let mut run_hl = false;
+    for (i, c) in shown.chars().enumerate() {
+        let on = i < cut && indices.contains(&i);
+        if on != run_hl && !run.is_empty() {
+            spans.push(Span::styled(std::mem::take(&mut run), if run_hl { hl } else { base }));
+        }
+        run_hl = on;
+        run.push(c);
+    }
+    if !run.is_empty() {
+        spans.push(Span::styled(run, if run_hl { hl } else { base }));
+    }
+    spans
+}
+
+/// The `ctrl+p` palette: a `tui-popup` with a `›` prompt and `tui-input` query, the fuzzy-matched
+/// commands (category badge · title with matches highlighted · key hint) and a key legend.
+fn draw_palette(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(p) = &app.palette else {
+        return;
+    };
+    let items = app.palette_items();
+    let total = app.palette_catalog().len();
+    let rows_cap = area.height.saturating_sub(7 + 2).clamp(3, PALETTE_MAX_ROWS);
+    app.palette_capacity.set(rows_cap as usize);
+    let inner_w = area.width.saturating_sub(6).min(76);
+    let inner_h = rows_cap + 3; // query, rule, results, legend
+
+    let title = Line::from(vec![Span::styled(" commands ", soft())]);
+    let popup = Popup::new(KnownSizeWrapper { inner: Paragraph::new(""), width: inner_w as usize, height: inner_h as usize })
+        .title(title)
+        .border_set(border::ROUNDED)
+        .border_style(accent());
+    let mut state = PopupState::default();
+    frame.render_stateful_widget(popup, area, &mut state);
+    let Some(pa) = *state.area() else {
+        return;
+    };
+    modal_hits(app, area, pa);
+    let inner = Rect { x: pa.x + 1, y: pa.y + 1, width: pa.width.saturating_sub(2), height: pa.height.saturating_sub(2) };
+    let inner = Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), ..inner };
+    if inner.height < 4 {
+        return;
+    }
+    let [query_row, rule_row, results, legend] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+
+    // Query: `› ` prompt, the input, and the match count on the right.
+    let count = if p.input.value().trim().is_empty() {
+        format!("{total} commands")
+    } else {
+        format!("{} of {total}", items.len())
+    };
+    let count_w = count.chars().count() as u16;
+    frame.render_widget(Paragraph::new(Span::styled("› ", accent().add_modifier(Modifier::BOLD))), query_row);
+    frame.render_widget(Paragraph::new(Span::styled(count, muted())).alignment(Alignment::Right), query_row);
+    let field = Rect { x: query_row.x + 2, width: query_row.width.saturating_sub(2 + count_w + 2), ..query_row };
+    hit(app, query_row, Target::PaletteInput);
+    if p.input.value().is_empty() {
+        let ph = Paragraph::new(Span::styled("Type a command, view, theme or subject…", muted()));
+        frame.render_widget(ph, field);
+        frame.set_cursor_position(Position::new(field.x, field.y));
+    } else {
+        draw_input(frame, &p.input, field, false, true);
+    }
+    frame.render_widget(Paragraph::new(Span::styled("─".repeat(rule_row.width as usize), Style::default().fg(pal().divider))), rule_row);
+
+    // Results.
+    hit(app, results, Target::Scroll(ScrollZone::Palette));
+    if items.is_empty() {
+        let msg = vec![
+            Line::from(Span::styled("No matching commands", soft())),
+            Line::from(Span::styled("try fewer letters · esc closes", muted())),
+        ];
+        empty_state(frame, results, msg);
+    } else {
+        let cap = results.height as usize;
+        let mut view = p.clone();
+        view.clamp(items.len(), cap);
+        let overflow = items.len() > cap;
+        let list = Rect { width: results.width.saturating_sub(u16::from(overflow) * 2), ..results };
+        for (k, (i, item)) in items.iter().enumerate().skip(view.scroll).take(cap).enumerate() {
+            let row = row_at(list, list.y + k as u16);
+            let selected = i == view.selected;
+            if selected {
+                frame.render_widget(Block::new().style(Style::default().bg(pal().highlight_bg)), row);
+            }
+            hit(app, row, Target::PaletteRow(i));
+            let cmd = &item.cmd;
+            let right = if cmd.active {
+                Span::styled("✓ current ", Style::default().fg(pal().ok))
+            } else if cmd.hint.is_empty() {
+                Span::raw("")
+            } else {
+                Span::styled(format!("{} ", cmd.hint), soft().add_modifier(Modifier::BOLD))
+            };
+            let badge = Span::styled(format!(" {:<7} ", cmd.category.badge()), category_style(cmd.category));
+            let room = (row.width as usize).saturating_sub(2 + badge.width() + 1 + right.width() + 2);
+            let base = if selected { strong() } else { Style::default() };
+            let mut spans = vec![Span::styled(if selected { "▸ " } else { "  " }, accent()), badge, Span::raw(" ")];
+            spans.extend(highlighted_title(&cmd.title, &item.indices, room, base));
+            frame.render_widget(Paragraph::new(Line::from(spans)), row);
+            frame.render_widget(Paragraph::new(right).alignment(Alignment::Right), row);
+        }
+        if overflow {
+            let mut sb = ScrollbarState::new(items.len().saturating_sub(cap) + 1).position(view.scroll);
+            frame.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(None)
+                    .end_symbol(None)
+                    .track_style(muted())
+                    .thumb_style(accent()),
+                results,
+                &mut sb,
+            );
+        }
+    }
+
+    // Legend.
+    let mut spans: Vec<Span> =
+        [("↵", "run"), ("↑↓ tab", "select"), ("esc", "close")].iter().flat_map(|(k, l)| key_hint(k, l)).collect();
+    spans.pop();
+    frame.render_widget(Paragraph::new(Line::from(spans)).alignment(Alignment::Right), legend);
 }
 
 #[cfg(test)]
@@ -3236,6 +3706,125 @@ mod tests {
         assert!(s.contains("CRON.LOG") && s.contains("created & parent-approved"), "{s}");
     }
 
+    /// Every Defaults row, top to bottom.
+    const DEFAULT_LABELS: [&str; 18] = [
+        "Gate pass type",
+        "Default range",
+        "From time",
+        "To time",
+        "Reason",
+        "Day filter",
+        "Mode",
+        "Auto-approve",
+        "Skip duplicates",
+        "Min attendance",
+        "Theme",
+        "WEEKLY AUTO-RUN",
+        "Cron job",
+        "Next run",
+        "Dry run",
+        "Recent log",
+        "Uses the defaults above",
+        "changes save automatically",
+    ];
+
+    #[test]
+    fn defaults_fit_80x24_without_clipping() {
+        let mut app = populated();
+        app.view = View::Defaults;
+        for f in DefaultsField::all() {
+            app.defaults_field = f;
+            for (w, h) in SIZES {
+                let s = render(&app, w, h);
+                for label in DEFAULT_LABELS {
+                    assert!(s.contains(label), "{f:?}: missing {label} at {w}x{h}\n{s}");
+                }
+                assert!(footer(&s).contains("quit"), "footer intact\n{s}");
+            }
+        }
+        // 80x24: all 20 body rows are used — the cron note is the last one, right above the footer.
+        let s = render(&app, 80, 24);
+        let lines: Vec<&str> = s.lines().collect();
+        let note = lines.iter().position(|l| l.contains("Uses the defaults above")).unwrap();
+        assert_eq!(note, 22, "\n{s}");
+        let theme = lines.iter().position(|l| l.contains("Theme")).unwrap();
+        let cron = lines.iter().position(|l| l.contains("WEEKLY AUTO-RUN")).unwrap();
+        assert_eq!(cron, theme + 2, "one blank row between the sections\n{s}");
+    }
+
+    #[test]
+    fn defaults_settings_scroll_on_short_terminals() {
+        let mut app = populated();
+        app.view = View::Defaults;
+        app.defaults_field = DefaultsField::Theme;
+        // 80x20 leaves 16 body rows: the settings list scrolls, the cron block stays whole.
+        let s = render(&app, 80, 20);
+        assert!(s.contains("▸ Theme"), "selected row scrolled into view\n{s}");
+        for label in ["WEEKLY AUTO-RUN", "Cron job", "Next run", "Dry run", "Recent log", "Uses the defaults above"] {
+            assert!(s.contains(label), "missing {label}\n{s}");
+        }
+        assert!(!s.contains("Gate pass type"), "top rows scrolled away\n{s}");
+        app.defaults_field = DefaultsField::PassType;
+        let s = render(&app, 80, 20);
+        assert!(s.contains("▸ Gate pass type") && !s.contains("  Theme "), "\n{s}");
+    }
+
+    #[test]
+    fn every_theme_renders_every_view_at_both_sizes() {
+        use crate::theme::Theme;
+        let mut app = with_attendance(with_timetable(populated()));
+        for theme in Theme::ALL {
+            app.config.theme = theme;
+            let p = theme.palette();
+            for (w, h) in SIZES {
+                for v in View::ALL {
+                    app.view = v;
+                    let buf = render_buf(&app, w, h);
+                    let s = text(&buf);
+                    assert!(s.contains("camu") && footer(&s).contains("quit"), "{theme:?} {v:?} {w}x{h}\n{s}");
+                    let brand = find(&buf, "camu").unwrap();
+                    assert_eq!(buf[brand].fg, p.accent, "{theme:?}: brand uses the accent");
+                }
+                app.view = View::Defaults;
+                app.defaults_field = DefaultsField::Theme;
+                let buf = render_buf(&app, w, h);
+                let s = text(&buf);
+                assert!(s.contains(&format!("‹ {} ›", theme.label())), "{theme:?} {w}x{h}\n{s}");
+                for label in DEFAULT_LABELS {
+                    assert!(s.contains(label), "{theme:?}: missing {label} at {w}x{h}\n{s}");
+                }
+                let swatch = find(&buf, "●●●●●").unwrap();
+                assert_eq!(buf[swatch].fg, p.accent);
+                assert_eq!(buf[(swatch.0 + 3, swatch.1)].fg, p.err);
+            }
+        }
+    }
+
+    #[test]
+    fn named_themes_recolour_pills_rows_and_toasts() {
+        use crate::theme::Theme;
+        let mut app = with_timetable(populated());
+        app.config.theme = Theme::Gruvbox;
+        let p = Theme::Gruvbox.palette();
+        let buf = render_buf(&app, 80, 24);
+        let day = find(&buf, " Day ").unwrap();
+        assert_eq!((buf[day].bg, buf[day].fg), (p.accent, p.text_on_accent), "active pill");
+        app.view = View::Passes;
+        let buf = render_buf(&app, 120, 36);
+        let pending = find(&buf, "● Pending").unwrap();
+        assert_eq!(buf[pending].fg, p.warn);
+        assert_eq!(buf[(pending.0 + 2, pending.1)].bg, p.highlight_bg, "selected row");
+        app.toast(Tone::Error, "nope");
+        let buf = render_buf(&app, 80, 24);
+        let (x, y) = find(&buf, "nope").unwrap();
+        assert_eq!(buf[(x - 2, y)].fg, p.err, "toast bar follows the theme");
+        // Switching back restores the original named colours.
+        app.config.theme = Theme::Default;
+        let buf = render_buf(&app, 80, 24);
+        let (x, y) = find(&buf, "nope").unwrap();
+        assert_eq!(buf[(x - 2, y)].fg, Color::Red);
+    }
+
     #[test]
     fn defaults_editing_places_a_real_cursor() {
         let mut app = populated();
@@ -3411,26 +4000,26 @@ mod tests {
         for (w, h) in SIZES {
             let buf = render_buf(&app, w, h);
             let header = find(&buf, "▸ Thu 17").unwrap();
-            assert_eq!(buf[header].fg, ACCENT, "selected day header is accented");
+            assert_eq!(buf[header].fg, pal().accent, "selected day header is accented");
             // Thursday's Data Structures cell (same column as the Thu header) is live → green.
             let (x, _) = header;
             let row = (0..buf.area.height)
                 .find(|&y| (x..x + 4).map(|i| buf[(i, y)].symbol()).collect::<String>() == "Data")
                 .expect("Thu DS cell");
-            assert_eq!(buf[(x, row)].fg, OK, "{w}x{h}: live class is green");
+            assert_eq!(buf[(x, row)].fg, pal().ok, "{w}x{h}: live class is green");
             assert!(buf[(x, row)].modifier.contains(Modifier::BOLD));
             // Its time label is green too.
             let t = find(&buf, if w >= 120 { "9:00–9:50" } else { "9:00 AM" }).unwrap();
-            assert_eq!(buf[t].fg, OK);
+            assert_eq!(buf[t].fg, pal().ok);
             // Cancelled Discrete Maths on Thursday: muted + crossed out.
             let cancelled = (0..buf.area.height)
                 .find(|&y| (x..x + 4).map(|i| buf[(i, y)].symbol()).collect::<String>() == "Disc")
                 .expect("Thu cancelled cell");
             assert!(buf[(x, cancelled)].modifier.contains(Modifier::CROSSED_OUT));
-            assert_eq!(buf[(x, cancelled)].fg, MUTED);
+            assert_eq!(buf[(x, cancelled)].fg, pal().muted);
             // Holiday header (Wed) is amber; holiday lane text is amber.
-            assert_eq!(buf[find(&buf, "Wed 16").unwrap()].fg, WARN);
-            assert_eq!(buf[find(&buf, "Founders").unwrap()].fg, WARN);
+            assert_eq!(buf[find(&buf, "Wed 16").unwrap()].fg, pal().warn);
+            assert_eq!(buf[find(&buf, "Founders").unwrap()].fg, pal().warn);
         }
         // Another week: no live highlight, no today marker.
         let mut app = app;
@@ -3554,7 +4143,7 @@ mod tests {
             assert!(s.contains("Day · Week") && s.contains("3 classes"), "{w}x{h}\n{s}");
             let buf = render_buf(&app, w, h);
             let day = find(&buf, "Day · Week").unwrap();
-            assert_eq!(buf[day].bg, ACCENT, "Day is the active pill");
+            assert_eq!(buf[day].bg, pal().accent, "Day is the active pill");
         }
         assert!(footer(&render(&app, 120, 36)).contains("w week view"));
         app.show_help = true;
@@ -3564,7 +4153,7 @@ mod tests {
         app.show_help = false;
         let buf = render_buf(&app, 80, 24);
         let week = find(&buf, "Week ").unwrap();
-        assert_eq!(buf[week].bg, ACCENT, "Week is the active pill");
+        assert_eq!(buf[week].bg, pal().accent, "Week is the active pill");
     }
 
     #[test]
@@ -3731,10 +4320,10 @@ mod tests {
 
     #[test]
     fn attendance_colors_follow_target() {
-        assert_eq!(attendance_color(80.0, 75.0), OK);
-        assert_eq!(attendance_color(79.9, 75.0), WARN);
-        assert_eq!(attendance_color(75.0, 75.0), WARN);
-        assert_eq!(attendance_color(74.9, 75.0), ERR);
+        assert_eq!(attendance_color(80.0, 75.0), pal().ok);
+        assert_eq!(attendance_color(79.9, 75.0), pal().warn);
+        assert_eq!(attendance_color(75.0, 75.0), pal().warn);
+        assert_eq!(attendance_color(74.9, 75.0), pal().err);
     }
 
     #[test]
@@ -3991,7 +4580,7 @@ mod tests {
         let s = text(&buf);
         let y = s.lines().position(|l| l.contains("▸ Thu 10 Dec 2026")).unwrap() as u16;
         let x = s.lines().nth(y as usize).unwrap().chars().position(|c| c == 'T').unwrap() as u16;
-        assert_eq!(buf[(x, y)].bg, Color::Indexed(236));
+        assert_eq!(buf[(x, y)].bg, pal().chip_bg);
 
         // A present row: no OD hint; an absent row with a leave says so.
         app.att_log.as_mut().unwrap().selected = 1;
@@ -4267,6 +4856,14 @@ mod tests {
         app.view = View::Defaults;
         app.defaults_field = DefaultsField::RangeDays;
         println!("── Defaults/range 120x36 ──\n{}", render(&app, 120, 36));
+        let mut pal = with_attendance(populated());
+        open_palette(&mut pal, "");
+        for (w, h) in SIZES {
+            println!("── Palette {w}x{h} ──\n{}", render(&pal, w, h));
+        }
+        open_palette(&mut pal, "");
+        open_palette(&mut pal, "os");
+        println!("── Palette `os` 80x24 ──\n{}", render(&pal, 80, 24));
         let mut od = app_with_od_modal();
         od.handle_paste("Smart India Hackathon finals at IIT Delhi");
         for (w, h) in SIZES {
@@ -4301,5 +4898,438 @@ mod tests {
         assert_eq!(truncate("hello", 10), "hello");
         assert_eq!(truncate("hello world", 6), "hello…");
         assert_eq!(truncate("abc", 0), "");
+    }
+
+    // ───────────────────────────── command palette & mouse ─────────────────────────────
+
+    use crate::hitmap::{ScrollZone, Target};
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    fn open_palette(app: &mut App, query: &str) {
+        app.handle_key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Char('p'), KeyModifiers::CONTROL));
+        for c in query.chars() {
+            app.handle_key(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char(c)));
+        }
+    }
+
+    fn mouse(app: &mut App, kind: MouseEventKind, x: u16, y: u16) {
+        app.handle_mouse(MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE });
+    }
+
+    /// Draws a frame (which rebuilds the hit map) and returns where `target` was drawn.
+    fn rect_of(app: &App, w: u16, h: u16, target: Target) -> Rect {
+        render_buf(app, w, h);
+        app.hits.borrow().find(target).unwrap_or_else(|| panic!("{target:?} not drawn at {w}x{h}\n{}", render(app, w, h)))
+    }
+
+    /// Draws a frame, then left-clicks the centre of `target`.
+    fn click(app: &mut App, w: u16, h: u16, target: Target) {
+        let r = rect_of(app, w, h, target);
+        mouse(app, MouseEventKind::Down(MouseButton::Left), r.x + r.width / 2, r.y + r.height / 2);
+    }
+
+    /// Draws a frame, then scrolls the wheel over the centre of the frame's `zone`.
+    fn wheel(app: &mut App, w: u16, h: u16, zone: ScrollZone, down: bool) {
+        let r = rect_of(app, w, h, Target::Scroll(zone));
+        let kind = if down { MouseEventKind::ScrollDown } else { MouseEventKind::ScrollUp };
+        mouse(app, kind, r.x + r.width / 2, r.y + r.height / 2);
+    }
+
+    #[test]
+    fn palette_renders_at_both_sizes_with_highlights() {
+        let mut app = with_attendance(populated());
+        open_palette(&mut app, "tokyo");
+        for (w, h) in SIZES {
+            let buf = render_buf(&app, w, h);
+            let s = text(&buf);
+            assert!(s.contains("commands") && s.contains("›"), "{w}x{h}\n{s}");
+            assert!(s.contains("THEME") && s.contains("Theme: Tokyo Night"), "{w}x{h}\n{s}");
+            assert!(s.contains(" of 30"), "match count\n{s}");
+            assert!(s.contains("esc close"), "legend\n{s}");
+            // `Tokyo` is drawn in the accent colour; the rest of the title isn't.
+            let (x, y) = find(&buf, "Tokyo Night").unwrap();
+            assert_eq!(buf[(x, y)].fg, Theme::Default.palette().accent);
+            assert_ne!(buf[(x + 6, y)].fg, Theme::Default.palette().accent, "`Night` isn't matched");
+            assert!(!s.lines().any(|l| l.chars().count() > w as usize));
+            let (_, cursor) = render_with_cursor(&app, w, h);
+            assert!(cursor.is_some(), "the query has a real cursor");
+            assert!(footer(&s).contains("esc"), "footer follows the palette\n{s}");
+        }
+        // Every command fits and the list scrolls at both sizes.
+        let mut app = with_attendance(populated());
+        open_palette(&mut app, "");
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            assert!(s.contains("VIEW") && s.contains("Go to Run") && s.contains("commands"), "{w}x{h}\n{s}");
+            assert!(s.contains("ctrl+s") || w < 100, "key hints on the right\n{s}");
+            assert!(s.contains("✓ current"), "active view / theme marked\n{s}");
+        }
+    }
+
+    #[test]
+    fn palette_shows_no_matching_commands() {
+        let mut app = populated();
+        open_palette(&mut app, "qqqqzz");
+        for (w, h) in SIZES {
+            let s = render(&app, w, h);
+            assert!(s.contains("No matching commands"), "{w}x{h}\n{s}");
+            assert!(s.contains("0 of"), "{s}");
+        }
+    }
+
+    #[test]
+    fn palette_mouse_rows_scroll_and_outside_click() {
+        let mut app = with_attendance(populated());
+        open_palette(&mut app, "");
+        wheel(&mut app, 80, 24, ScrollZone::Palette, true);
+        wheel(&mut app, 80, 24, ScrollZone::Palette, true);
+        assert_eq!(app.palette.as_ref().unwrap().selected, 2, "the wheel moves the highlight");
+        wheel(&mut app, 80, 24, ScrollZone::Palette, false);
+        assert_eq!(app.palette.as_ref().unwrap().selected, 1);
+        // Clicking the query or the frame does nothing; outside closes.
+        click(&mut app, 80, 24, Target::PaletteInput);
+        assert!(app.palette.is_some());
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 0, 0);
+        assert!(app.palette.is_none(), "click outside dismisses");
+        assert_eq!(app.view, View::Attendance, "…without switching tabs under it");
+
+        // A result row runs its command.
+        open_palette(&mut app, "go to time");
+        click(&mut app, 120, 36, Target::PaletteRow(0));
+        assert!(app.palette.is_none());
+        assert_eq!(app.view, View::Timetable);
+    }
+
+    #[test]
+    fn clicking_tabs_and_the_cron_pill() {
+        let mut app = populated();
+        for (w, h) in SIZES {
+            for v in View::ALL {
+                click(&mut app, w, h, Target::Tab(v));
+                assert_eq!(app.view, v, "{w}x{h}");
+            }
+            click(&mut app, w, h, Target::Tab(View::Run));
+            click(&mut app, w, h, Target::CronPill);
+            assert_eq!((app.view, app.defaults_field), (View::Defaults, DefaultsField::Cron));
+        }
+        // Tab labels sit where they are drawn: the `4 Timetable` region holds that text.
+        let buf = render_buf(&app, 120, 36);
+        let r = app.hits.borrow().find(Target::Tab(View::Timetable)).unwrap();
+        let label: String = (r.x..r.right()).map(|x| buf[(x, r.y)].symbol().to_string()).collect();
+        assert_eq!(label, "4 Timetable");
+    }
+
+    #[test]
+    fn run_view_mouse_steps_dates_and_runs() {
+        let mut app = populated();
+        click(&mut app, 120, 36, Target::RunStep(RunField::Start, -1));
+        assert_eq!((app.run_field, app.start_date.as_str()), (RunField::Start, "2026-12-16"));
+        click(&mut app, 80, 24, Target::RunStep(RunField::End, 1));
+        assert_eq!((app.run_field, app.end_date.as_str()), (RunField::End, "2026-12-25"));
+        // The `›` region covers the `›` glyph.
+        let buf = render_buf(&app, 80, 24);
+        let r = app.hits.borrow().find(Target::RunStep(RunField::End, 1)).unwrap();
+        assert!((r.x..r.right()).any(|x| buf[(x, r.y)].symbol() == "›"));
+        let r = app.hits.borrow().find(Target::RunStep(RunField::End, -1)).unwrap();
+        assert!((r.x..r.right()).any(|x| buf[(x, r.y)].symbol() == "‹"));
+        click(&mut app, 80, 24, Target::RunField(RunField::Start));
+        assert_eq!(app.run_field, RunField::Start);
+        click(&mut app, 80, 24, Target::RunButton);
+        assert_eq!(app.run_field, RunField::Run);
+        assert!(!app.busy, "no client → nothing runs, no network");
+        click(&mut app, 80, 24, Target::RunEditDefaults);
+        assert_eq!(app.view, View::Defaults);
+    }
+
+    #[test]
+    fn run_plan_and_log_scroll_with_the_wheel() {
+        let mut app = populated();
+        app.end_date = "2027-01-20".into();
+        let s = render(&app, 80, 24);
+        assert!(s.contains("more"), "{s}");
+        wheel(&mut app, 80, 24, ScrollZone::RunPlan, true);
+        wheel(&mut app, 80, 24, ScrollZone::RunPlan, true);
+        assert_eq!(app.plan_scroll, 2);
+        assert!(render(&app, 80, 24).contains("2 above"));
+        for _ in 0..100 {
+            wheel(&mut app, 80, 24, ScrollZone::RunPlan, true);
+        }
+        let cap = app.plan_capacity.get();
+        assert_eq!(app.plan_scroll, 35 - cap, "clamped to the last page");
+
+        app.show_run_log = true;
+        app.run_log = (0..40).map(|i| LogEntry { kind: LogKind::Info, text: format!("line {i}") }).collect();
+        assert!(render(&app, 80, 24).contains("line 39"), "newest pinned");
+        wheel(&mut app, 80, 24, ScrollZone::RunLog, false);
+        wheel(&mut app, 80, 24, ScrollZone::RunLog, false);
+        assert_eq!(app.run_log_scroll, 2);
+        let s = render(&app, 80, 24);
+        assert!(s.contains("line 37") && !s.contains("line 39"), "{s}");
+        click(&mut app, 80, 24, Target::RunBackToPlan);
+        assert!(!app.show_run_log);
+    }
+
+    #[test]
+    fn passes_rows_click_and_scroll() {
+        let mut app = populated();
+        app.view = View::Passes;
+        click(&mut app, 120, 36, Target::PassRow(2));
+        assert_eq!(app.pass_idx, 2);
+        wheel(&mut app, 120, 36, ScrollZone::Passes, false);
+        assert_eq!(app.pass_idx, 1);
+        // Cancel confirmation: inside does nothing, `y` would cancel, outside keeps the pass.
+        app.confirm_cancel = Some(app.passes[1].clone());
+        click(&mut app, 80, 24, Target::ModalBody);
+        assert!(app.confirm_cancel.is_some());
+        click(&mut app, 80, 24, Target::ConfirmNo);
+        assert!(app.confirm_cancel.is_none());
+        assert_eq!(app.status.text, "Kept the pass.");
+        app.confirm_cancel = Some(app.passes[1].clone());
+        let buf = render_buf(&app, 80, 24);
+        let r = app.hits.borrow().find(Target::ConfirmYes).unwrap();
+        assert_eq!(buf[(r.x, r.y)].symbol(), "y", "the y button sits on the y");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 1, 1);
+        assert!(app.confirm_cancel.is_none(), "click outside dismisses");
+        assert_eq!(app.view, View::Passes);
+    }
+
+    #[test]
+    fn defaults_checkboxes_cyclers_and_time_stepper() {
+        let (mut app, dir) = test_app();
+        signed_in(&mut app);
+        app.view = View::Defaults;
+        assert!(app.config.auto_approve);
+        click(&mut app, 120, 36, Target::DefaultsToggle(DefaultsField::AutoApprove));
+        assert!(!app.config.auto_approve, "checkbox toggles");
+        assert!(!crate::config::load_from(&dir).0.auto_approve, "and saves");
+        click(&mut app, 80, 24, Target::DefaultsToggle(DefaultsField::SkipExisting));
+        assert_eq!(app.defaults_field, DefaultsField::SkipExisting);
+        // A row click focuses; the arrows then step.
+        click(&mut app, 120, 36, Target::DefaultsRow(DefaultsField::Theme));
+        assert_eq!((app.defaults_field, app.config.theme), (DefaultsField::Theme, Theme::Default));
+        click(&mut app, 120, 36, Target::DefaultsStep(DefaultsField::Theme, 1));
+        assert_eq!(app.config.theme, Theme::TokyoNight);
+        click(&mut app, 120, 36, Target::DefaultsStep(DefaultsField::Theme, -1));
+        click(&mut app, 120, 36, Target::DefaultsStep(DefaultsField::Theme, -1));
+        assert_eq!(app.config.theme, Theme::MinimalMono);
+        click(&mut app, 80, 24, Target::DefaultsRow(DefaultsField::MinAttendance));
+        click(&mut app, 80, 24, Target::DefaultsStep(DefaultsField::MinAttendance, 1));
+        assert_eq!(app.config.min_attendance_pct, 76);
+        click(&mut app, 80, 24, Target::DefaultsRow(DefaultsField::FromTime));
+        let from = app.config.from_time.clone();
+        click(&mut app, 80, 24, Target::DefaultsStep(DefaultsField::FromTime, 1));
+        assert_ne!(app.config.from_time, from, "▸ steps the time");
+        click(&mut app, 80, 24, Target::DefaultsStep(DefaultsField::FromTime, -1));
+        assert_eq!(app.config.from_time, from);
+        click(&mut app, 80, 24, Target::DefaultsMeridiem(DefaultsField::FromTime));
+        assert_ne!(app.config.from_time, from, "AM/PM chip flips");
+        // Clicking the selected text row opens its editor; clicking elsewhere drops the edit.
+        click(&mut app, 120, 36, Target::DefaultsRow(DefaultsField::Reason));
+        click(&mut app, 120, 36, Target::DefaultsRow(DefaultsField::Reason));
+        assert!(app.editing.is_some());
+        click(&mut app, 120, 36, Target::EditInput);
+        assert!(app.editing.is_some(), "clicking the editor keeps it");
+        click(&mut app, 120, 36, Target::DefaultsRow(DefaultsField::Mode));
+        assert!(app.editing.is_none());
+        // The wheel walks the rows.
+        wheel(&mut app, 120, 36, ScrollZone::Defaults, true);
+        assert_eq!(app.defaults_field, DefaultsField::AutoApprove);
+    }
+
+    #[test]
+    fn leave_form_mouse() {
+        let mut app = leave_view(LeaveScope::PeriodWise);
+        for (w, h) in SIZES {
+            click(&mut app, w, h, Target::LeaveRow(LeaveField::Scope));
+            assert_eq!(app.lv.field, LeaveField::Scope);
+        }
+        click(&mut app, 120, 36, Target::LeaveStep(LeaveField::Type, 1));
+        assert_eq!((app.lv.field, app.lv_leave().label()), (LeaveField::Type, "Medical Leave"));
+        click(&mut app, 120, 36, Target::LeaveStep(LeaveField::End, 1));
+        assert_eq!(app.lv.end, NaiveDate::from_ymd_opt(2026, 12, 19).unwrap());
+        click(&mut app, 120, 36, Target::LeaveStep(LeaveField::End, -1));
+        assert_eq!(app.lv.end, NaiveDate::from_ymd_opt(2026, 12, 18).unwrap());
+        // Period checkboxes toggle.
+        let before = app.lv.selected.clone();
+        click(&mut app, 120, 36, Target::LeavePeriod(0));
+        assert_eq!(app.lv.field, LeaveField::Periods);
+        assert_ne!(app.lv.selected, before);
+        click(&mut app, 120, 36, Target::LeavePeriod(0));
+        assert_eq!(app.lv.selected, before);
+        wheel(&mut app, 120, 36, ScrollZone::LeavePeriods, true);
+        assert_eq!(app.lv.cursor, 1);
+        // Reason input, Apply, recent rows.
+        click(&mut app, 80, 24, Target::LeaveRow(LeaveField::Reason));
+        assert_eq!(app.lv.field, LeaveField::Reason);
+        click(&mut app, 80, 24, Target::LeaveSubmit);
+        assert_eq!(app.lv.field, LeaveField::Submit);
+        assert!(app.lv.error.is_some(), "validation runs (no reason yet)");
+        click(&mut app, 120, 36, Target::LeaveRecent(2));
+        assert_eq!((app.lv.field, app.lv.recent_idx), (LeaveField::Recent, 2));
+        wheel(&mut app, 120, 36, ScrollZone::LeaveRecent, false);
+        assert_eq!(app.lv.recent_idx, 1);
+        // Half day: the Session cycler.
+        let mut app = leave_view(LeaveScope::HalfDay);
+        click(&mut app, 80, 24, Target::LeaveStep(LeaveField::Session, 1));
+        assert_eq!(app.lv.session, crate::leave::Session::Pm);
+    }
+
+    #[test]
+    fn timetable_mouse_steps_switches_and_picks_days() {
+        let mut app = with_timetable(populated());
+        click(&mut app, 120, 36, Target::TtStep(1));
+        assert_eq!(app.tt_date, thu() + chrono::Duration::days(1));
+        click(&mut app, 80, 24, Target::TtStep(-1));
+        assert_eq!(app.tt_date, thu());
+        click(&mut app, 120, 36, Target::TtMode(TtMode::Week));
+        assert_eq!(app.tt_mode, TtMode::Week);
+        let mut app = with_week(app);
+        click(&mut app, 120, 36, Target::TtStep(1));
+        assert_eq!(app.tt_date, thu() + chrono::Duration::days(7), "the week arrows step a week");
+        click(&mut app, 120, 36, Target::TtStep(-1));
+        let mon = week_monday(thu());
+        click(&mut app, 120, 36, Target::WeekDay(mon));
+        assert_eq!((app.tt_date, app.tt_mode), (mon, TtMode::Week), "a column selects its day");
+        click(&mut app, 80, 24, Target::WeekDay(mon));
+        assert_eq!(app.tt_mode, TtMode::Day, "clicking the selected day opens it");
+        click(&mut app, 80, 24, Target::TtToggle);
+        assert_eq!(app.tt_mode, TtMode::Week);
+        click(&mut app, 80, 24, Target::TtMode(TtMode::Week));
+        assert_eq!(app.tt_mode, TtMode::Day, "clicking the active pill toggles");
+        click(&mut app, 80, 24, Target::TtMode(TtMode::Week));
+        click(&mut app, 80, 24, Target::TtOpenDay);
+        assert_eq!(app.tt_mode, TtMode::Day);
+    }
+
+    #[test]
+    fn timetable_wheel_scrolls_day_and_week() {
+        let mut app = with_timetable(populated());
+        app.now_override = thu().and_hms_opt(7, 0, 0);
+        let day = app.tt_cache.get_mut(&thu()).unwrap();
+        let extra = day.periods.clone();
+        for _ in 0..4 {
+            day.periods.extend(extra.clone());
+        }
+        wheel(&mut app, 80, 24, ScrollZone::Timetable, true);
+        assert_eq!(app.tt_scroll, 1);
+        wheel(&mut app, 80, 24, ScrollZone::Timetable, false);
+        assert_eq!(app.tt_scroll, 0);
+        let mut app = with_week(populated());
+        let mon = week_monday(thu());
+        let classes: Vec<Value> = (0..14u32)
+            .map(|i| {
+                json!({
+                    "_id": format!("x{i}"), "title": format!("Subject {i}"),
+                    "start": format!("2026-12-15T{:02}:{:02}:00Z", 7 + i / 2, (i % 2) * 30),
+                    "end": format!("2026-12-15T{:02}:{:02}:00Z", 7 + i / 2, (i % 2) * 30 + 25)
+                })
+            })
+            .collect();
+        app.wk_cache.insert(mon, WeekTimetable::from_output(&json!({"data": [classes, null, null]}), mon).unwrap());
+        app.now_override = thu().and_hms_opt(6, 0, 0);
+        wheel(&mut app, 80, 16, ScrollZone::Timetable, true);
+        wheel(&mut app, 80, 16, ScrollZone::Timetable, true);
+        assert_eq!(app.wk_scroll, 2, "{}", render(&app, 80, 16));
+        wheel(&mut app, 80, 16, ScrollZone::Timetable, false);
+        assert_eq!(app.wk_scroll, 1);
+    }
+
+    #[test]
+    fn attendance_mouse_selects_opens_filters_and_backs_out() {
+        let mut app = with_attendance(populated());
+        click(&mut app, 120, 36, Target::Subject(2));
+        assert_eq!((app.att_idx, app.att_log.is_none()), (2, true), "first click selects");
+        wheel(&mut app, 120, 36, ScrollZone::Subjects, false);
+        assert_eq!(app.att_idx, 1);
+        app.att_log_cache.insert("sub-os".into(), sample_log());
+        click(&mut app, 80, 24, Target::Subject(1));
+        assert_eq!(app.att_log.as_ref().map(|l| l.subject.id.as_str()), Some("sub-os"), "second click opens the log");
+        click(&mut app, 120, 36, Target::LogFilter(LogFilter::All));
+        assert_eq!(app.att_log.as_ref().unwrap().filter, LogFilter::All);
+        assert_eq!(app.visible_log().len(), 3);
+        click(&mut app, 120, 36, Target::LogRow(2));
+        assert_eq!(app.att_log.as_ref().unwrap().selected, 2);
+        wheel(&mut app, 120, 36, ScrollZone::AttendanceLog, false);
+        assert_eq!(app.att_log.as_ref().unwrap().selected, 1);
+        click(&mut app, 80, 24, Target::LogFilter(LogFilter::Absent));
+        assert_eq!(app.att_log.as_ref().unwrap().filter, LogFilter::Absent);
+        click(&mut app, 80, 24, Target::LogBack);
+        assert!(app.att_log.is_none());
+    }
+
+    #[test]
+    fn clicking_the_selected_absent_row_opens_the_od_modal() {
+        let mut app = with_attendance(populated());
+        open_log(&mut app, LogFilter::Absent);
+        let periods = DayTimetable::from_output(&crate::leave::tests::uniq_periods_output()).unwrap().periods;
+        app.od_periods_cache.insert(NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(), periods);
+        click(&mut app, 120, 36, Target::LogRow(1));
+        assert!(app.od.is_none(), "first click selects");
+        click(&mut app, 120, 36, Target::LogRow(1));
+        assert!(app.od.is_some(), "second click opens the quick OD");
+        // Inside the modal: leave type, periods, reason, apply; outside closes it.
+        let leave = app.od_leave().code;
+        click(&mut app, 120, 36, Target::OdLeaveStep(1));
+        assert_ne!(app.od_leave().code, leave);
+        let selected = app.od.as_ref().unwrap().selected.clone();
+        click(&mut app, 120, 36, Target::OdPeriod(0));
+        assert_ne!(app.od.as_ref().unwrap().selected, selected);
+        assert_eq!(app.od.as_ref().unwrap().focus, OdFocus::Periods);
+        click(&mut app, 120, 36, Target::OdReason);
+        assert_eq!(app.od.as_ref().unwrap().focus, OdFocus::Reason);
+        click(&mut app, 80, 24, Target::OdApply);
+        assert!(app.od.as_ref().unwrap().error.is_some(), "apply validates (no reason)");
+        click(&mut app, 80, 24, Target::ModalBody);
+        assert!(app.od.is_some());
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 0, 0);
+        assert!(app.od.is_none(), "click outside closes");
+        assert_eq!(app.view, View::Attendance);
+    }
+
+    #[test]
+    fn help_and_login_mouse() {
+        let mut app = populated();
+        app.show_help = true;
+        click(&mut app, 80, 24, Target::ModalBody);
+        assert!(app.show_help, "inside keeps it open");
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 0, 0);
+        assert!(!app.show_help, "outside closes");
+
+        let (mut app, _) = test_app();
+        assert_eq!(app.screen, Screen::Login);
+        click(&mut app, 80, 24, Target::LoginField(LoginField::BaseUrl));
+        assert_eq!(app.login_field, LoginField::BaseUrl);
+        click(&mut app, 80, 24, Target::LoginField(LoginField::Password));
+        assert_eq!(app.login_field, LoginField::Password);
+        assert!(app.remember_creds);
+        click(&mut app, 80, 24, Target::LoginField(LoginField::Remember));
+        assert!(!app.remember_creds, "the checkbox toggles");
+        click(&mut app, 80, 24, Target::LoginField(LoginField::Submit));
+        assert!(app.login_error.is_some(), "sign in validates (empty fields), no network");
+        app.login_error = None;
+        click(&mut app, 120, 36, Target::LoginCookieToggle);
+        assert!(app.cookie_mode);
+        assert_eq!(app.login_field, LoginField::Cookie);
+        click(&mut app, 120, 36, Target::LoginField(LoginField::BaseUrl));
+        assert_eq!(app.login_field, LoginField::BaseUrl);
+        click(&mut app, 120, 36, Target::LoginCookieToggle);
+        assert!(!app.cookie_mode);
+    }
+
+    #[test]
+    fn hit_regions_stay_inside_the_frame_for_every_view() {
+        let mut app = with_attendance(with_timetable(populated()));
+        for (w, h) in [(80, 24), (120, 36), (60, 16)] {
+            for v in View::ALL {
+                app.view = v;
+                render_buf(&app, w, h);
+                let frame = Rect::new(0, 0, w, h);
+                for (r, t) in app.hits.borrow().regions() {
+                    assert!(frame.contains(Position::new(r.x, r.y)) && r.right() <= w && r.bottom() <= h, "{t:?} {r:?} at {w}x{h}");
+                }
+            }
+        }
+        render_buf(&app, 40, 10);
+        assert!(app.hits.borrow().regions().is_empty(), "too small: nothing clickable");
     }
 }

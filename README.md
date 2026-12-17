@@ -27,9 +27,51 @@ Set your defaults once. After that, each run only needs a date range.
 | **Leave** | `3` | Apply for an **OD**, **Medical Leave**, **Leave** (or any other leave type your institute has) for a full day, half day or chosen periods, and browse / cancel your recent leaves & ODs. |
 | **Timetable** | `4` | The day's classes as a timeline, with the running (`NOW`) or next (`NEXT`) class highlighted. Press `w` for the **week grid** (Mon–Sat, plus Sunday when it has classes). |
 | **Attendance** | `5` | Overall, this-month and per-subject attendance, how many classes you can skip or must attend, and a per-subject log where `Enter` on an absent class applies an OD for that period. |
-| **Defaults** | `6` | Gate pass type, default range, from/to time, reason, day filter, mode, auto-approve and skip duplicates. Changes **save automatically**. This view also holds the **weekly auto-run** cron toggle (`t`), a dry run (`x`) and the recent `cron.log` (`l`). |
+| **Defaults** | `6` | Gate pass type, default range, from/to time, reason, day filter, mode, auto-approve, skip duplicates, minimum attendance and **colour theme**. Changes **save automatically**. This view also holds the **weekly auto-run** cron toggle (`t`), a dry run (`x`) and the recent `cron.log` (`l`). |
 
-Switch views with `1`–`6`, `F1`–`F6` or `Tab` / `Shift+Tab`. Press `?` in any view to see its shortcuts. On an 80-column terminal the tabs shorten to `1 Run  2 Pass  3 Leave  4 Time  5 Att  6 Def`.
+Switch views with `1`–`6`, `F1`–`F6` or `Tab` / `Shift+Tab`. Press `?` in any view to see its shortcuts, `Ctrl+P` for the command palette, or just click. On an 80-column terminal the tabs shorten to `1 Run  2 Pass  3 Leave  4 Time  5 Att  6 Def`.
+
+### Command palette (`Ctrl+P`)
+
+Press **`Ctrl+P`** in any view to fuzzy-search everything the TUI can do, then press `Enter` to run it:
+
+```
+╭ commands ────────────────────────────────────────────────────────────────╮
+│ › os                                                             6 of 30 │
+│ ──────────────────────────────────────────────────────────────────────── │
+│ ▸  SUBJECT  Attendance: Operating Systems (70.0% · attend +6)            │
+│    VIEW     Go to Passes                                              2  │
+│    SUBJECT  Attendance: Professional Ethics (0.0% · no classes)          │
+│                                        ↵ run   ↑↓ tab select   esc close │
+╰──────────────────────────────────────────────────────────────────────────╯
+```
+
+* Type a few letters in any order of words (`tokyo`, `go def`, `cron`, `os`). Matching is case-insensitive and fuzzy: the letters only have to appear in order. Matches at the start of a word, runs of consecutive letters and exact prefixes rank first, and the matched letters are highlighted.
+* `↑` / `↓` or `Tab` / `Shift+Tab` move the selection, `PgUp` / `PgDn` jump a page and `Enter` runs the command. `Esc` or `Ctrl+P` closes the palette without running anything. The query is a real text field with cursor editing, and `Cmd+V` / `Ctrl+V` paste into it.
+* The commands are rebuilt from the app's current state every time, so they are always accurate:
+  * **Views:** `Go to Run`, `Go to Passes`, `Go to Leave / OD`, `Go to Timetable`, `Go to Attendance`, `Go to Defaults`.
+  * **Actions:** `Run gate pass batch`, `Approve all pending passes`, `Reset run dates to defaults`, `Apply OD` / `Apply Medical Leave` / `Apply Leave` (opens the Leave tab with that type picked and the Reason field focused), `Toggle Timetable Day / Week`, `Timetable: Jump to Today`, `Toggle weekly cron (currently ON/OFF)`, `Dry-run weekly cron`, `Refresh data`, `Sign in / Switch account`, `Toggle Help (?)` and `Quit`.
+  * **Themes:** all six, with the active one marked `✓ current`. Picking one recolours the TUI and saves it to `config.json`.
+  * **Subjects:** once attendance has loaded, one entry per subject, such as `Attendance: Operating Systems (82.4% · can skip +3)`. Picking one switches to **5 Attendance** and opens that subject's attendance log.
+* Each row shows a category badge (`VIEW`, `ACTION`, `THEME`, `SUBJECT`) and, on the right, the key that does the same thing (`Ctrl+S`, `w`, `t` …).
+
+### Mouse
+
+The TUI captures the mouse, and every click target is recorded from the layout as it is drawn, so clicks land exactly on what you see at any terminal size.
+
+| Where | Click | Wheel |
+| --- | --- | --- |
+| Top bar | a tab label switches to that view; the `CRON ON/OFF` pill opens Defaults on the Cron row | |
+| **Run** | Start / End rows focus them, `‹` / `›` step a day, `6 edit` opens Defaults, `▶ Run` starts the batch, `l back to plan` closes the log | scrolls the plan or the run log |
+| **Passes** | a row selects that pass | moves the selection |
+| **Leave** | a row focuses it; `‹` / `›` cycle Type, Scope and Session or step a date; period checkboxes toggle; the Reason field focuses; `▶ Apply` submits; a Recent row selects it | moves through the form, the periods or Recent |
+| **Timetable** | `◂` / `▸` step a day (or a week in the grid); `Day · Week` switches the layout; in the week grid a day column selects that day, and clicking the selected day opens it in the Day view | scrolls the day or the week grid |
+| **Attendance** | a subject row selects it (click it again to open its log); in the log, `Absent` / `Present` / `All` filter it, `◂ Subject` goes back, a row selects it, and clicking a selected absent class opens the quick-OD dialog | moves through the subjects or the log |
+| **Defaults** | a row focuses it (click the focused row again to change or edit it); checkboxes toggle; `‹ ›` / `◂ ▸` step cyclers, the theme, minimum attendance, range days and times; the AM/PM chip flips | moves through the settings |
+| **Sign-in** | Portal / Email / Password / Cookie fields focus; the Remember checkbox toggles; `Sign in` submits; the `ctrl+k` hint switches to session-cookie mode | |
+| Dialogs | `y` / `any key` buttons in cancel confirmations; the OD dialog's leave-type `‹ ›`, period checkboxes, Reason field, `↵ apply` and `esc close`; clicking a palette row runs it | moves the palette or OD period selection |
+
+A dialog always gets clicks first. Clicking outside the command palette, help, a cancel confirmation or the OD dialog closes it. Mouse moves and drags are ignored. To select text with the mouse while the TUI is running, hold `Shift` (or `Option` in macOS Terminal / iTerm2).
 
 ### Time selector
 
@@ -175,6 +217,21 @@ Under the hood, this uses the same calls as MyCamu's own leave form: `POST /api/
 
 > **Upgrading from 0.1.x:** timetable and attendance need program details that older `session.json` files don't have. The app fetches them with one fresh sign-in when it can. If it can't, these tabs ask you to press **Ctrl+L** and sign in again with your email & password once.
 
+### Colour themes
+
+**6 Defaults → Theme** cycles through six palettes with `←` / `→` (or `Enter` / `Space`). The whole TUI recolours immediately and the choice is saved to `config.json` as `"theme"`:
+
+| Theme | `config.json` | Look |
+|---|---|---|
+| Default | `default` | the original cyan / green / yellow / red, in your terminal's own colours |
+| Tokyo Night | `tokyo_night` | indigo-blue `#7aa2f7`, green `#9ece6a`, amber `#e0af68`, coral `#f7768e` |
+| Catppuccin Mocha | `catppuccin_mocha` | mauve `#cba6f7` / blue `#89b4fa`, green `#a6e3a1`, yellow `#f9e2af`, red `#f38ba8` |
+| Gruvbox | `gruvbox` | yellow `#fabd2f` / aqua `#8ec07c`, green `#b8bb26`, orange `#fe8019`, red `#fb4934` |
+| Nord | `nord` | frost `#88c0d0`, green `#a3be8c`, yellow `#ebcb8b`, red `#bf616a` |
+| Minimal Mono | `minimal_mono` | white on grey with muted status tints, for high-contrast or monochrome setups |
+
+Named themes use 24-bit colour. Configs without a `"theme"` key, or with a name the app doesn't know, use `default`.
+
 ### One config for everything
 
 All defaults live in `~/.config/camu-gatepass-tui/config.json`:
@@ -193,7 +250,8 @@ All defaults live in `~/.config/camu-gatepass-tui/config.json`:
   "auto_approve": true,
   "skip_existing": true,
   "start_offset_days": 1,
-  "num_days": 7
+  "num_days": 7,
+  "theme": "default"
 }
 ```
 
@@ -214,6 +272,41 @@ camu --set-cookie 's%3A…'    # or pass it directly
 
 Or press `Ctrl+K` on the login screen and paste the cookie there. Cookie import reuses the student details cached by one earlier successful sign-in.
 
+## Status bar: `camu bar`
+
+`camu bar` prints one line about your day for a menu bar or status line (`camu --bar` works too):
+
+```text
+Now: Operating Systems (22m left) · LH-204 | Att: 81.4%
+Next: Operating Systems in 14m · LH-204 | Att: 81.4%
+Holiday: Republic Day | Att: 81.4%
+Classes done · Att: 81.4% · 2 below 75% · 1 pending
+```
+
+| Flag | Output |
+|---|---|
+| *(none)* | the single line above |
+| `--json` | `{"text", "state": "now"\|"next"\|"done"\|"holiday"\|"free"\|"offline", "class": {subject, room, start, end, in_minutes, left_minutes}, "attendance": {overall_pct, present, total, min_pct, below_target}, "pending_passes", "cached", "stale", "updated_at", "error"}` |
+| `--swiftbar` | a SwiftBar / xbar plugin: the title (`OS in 14m · 81.4%`), then today's periods with times and rooms, attendance with the subjects below target and how many classes to attend, and *Open Camu TUI* / *Refresh* items |
+| `--ttl SECS` | refresh from MyCamu at most once per `SECS` (default `300`) |
+| `--no-cache` | refresh now |
+
+Bars poll often, so `camu bar` keeps the day's timetable, attendance and pending-pass count in `~/.config/camu-gatepass-tui/bar-cache.json` (`0600`) and asks MyCamu at most once per `--ttl`. A failed refresh isn't retried for at least a minute, and only one process refreshes at a time. Refreshes reuse `session.json` the same way the TUI does. If there is no session, or MyCamu can't be reached, you get `camu: sign in`, `camu: rate-limited` or the last data marked with `~`. The exit code is still 0, so the bar keeps working.
+
+```bash
+# tmux (~/.tmux.conf)
+set -g status-interval 30
+set -g status-right '#(camu bar)'
+
+# SketchyBar (sketchybarrc)
+sketchybar --add item camu right \
+           --set camu update_freq=30 script='sketchybar --set camu label="$(camu bar)"'
+
+# SwiftBar / xbar: save as ~/SwiftBar/camu.1m.sh and chmod +x
+#!/bin/sh
+exec /usr/local/bin/camu bar --swiftbar
+```
+
 ## Headless CLI flags
 
 ```bash
@@ -225,5 +318,6 @@ camu --run-weekly --dry-run
 camu --run-weekly
 camu --check-auth
 camu --set-cookie [VALUE|-]
+camu bar [--json|--swiftbar] [--ttl SECS] [--no-cache]
 camu --help
 ```

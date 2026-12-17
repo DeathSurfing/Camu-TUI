@@ -5,6 +5,7 @@
 //! migrated to `config.json` the first time it is loaded.
 
 use crate::api::{DEFAULT_BASE_URL, parse_flexible_time};
+use crate::theme::Theme;
 use chrono::{Datelike, Duration, NaiveDate, NaiveTime, Timelike, Weekday};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -105,6 +106,8 @@ pub struct Config {
     pub start_offset_days: i64,
     /// Weekly cron: number of consecutive days to cover (7 = Fri..Thu).
     pub num_days: i64,
+    /// TUI colour theme (missing in older configs → `default`).
+    pub theme: Theme,
 }
 
 impl Default for Config {
@@ -124,6 +127,7 @@ impl Default for Config {
             min_attendance_pct: 75,
             start_offset_days: 1,
             num_days: 7,
+            theme: Theme::Default,
         }
     }
 }
@@ -380,6 +384,26 @@ pub(crate) mod tests {
         assert!(dir.join(CONFIG_FILE).is_file());
         assert!(dir.join(LEGACY_CONFIG_FILE).is_file(), "legacy file is left untouched");
         assert_eq!(load_from(&dir).1, ConfigSource::File);
+    }
+
+    #[test]
+    fn theme_persists_and_old_or_odd_configs_still_load() {
+        use crate::theme::Theme;
+        let dir = temp_dir("theme");
+        // A v0.4 config.json has no "theme" key.
+        fs::write(dir.join(CONFIG_FILE), r#"{"reason":"dinner","min_attendance_pct":80}"#).unwrap();
+        let (cfg, src) = load_from(&dir);
+        assert_eq!((src, cfg.theme, cfg.reason.as_str()), (ConfigSource::File, Theme::Default, "dinner"));
+        for t in Theme::ALL {
+            save_to(&dir, &Config { theme: t, ..cfg.clone() }).unwrap();
+            assert_eq!(load_from(&dir).0.theme, t);
+        }
+        // An unknown theme name only resets the theme, not the rest of the config.
+        fs::write(dir.join(CONFIG_FILE), r#"{"reason":"dinner","theme":"solarized"}"#).unwrap();
+        let (cfg, src) = load_from(&dir);
+        assert_eq!((src, cfg.theme, cfg.reason.as_str()), (ConfigSource::File, Theme::Default, "dinner"));
+        fs::write(dir.join(CONFIG_FILE), r#"{"theme":"Catppuccin Mocha"}"#).unwrap();
+        assert_eq!(load_from(&dir).0.theme, Theme::CatppuccinMocha);
     }
 
     #[test]
